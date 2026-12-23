@@ -4,7 +4,8 @@ Self-hosted monitoring for Nextcloud. It polls the External monitoring API (the 
 
 - **Dashboard:** uptime, response time, CPU, memory, disk, database, files, active users, shares, PHP, caches and pending updates, from 24 hours to 1 year
 - **Reports:** daily, weekly or monthly, plus any date range, as HTML (print to PDF) or CSV, with optional email delivery
-- **Logs (optional):** sign-ins, failed sign-ins, opened and changed files, sharing, admin changes, Nextcloud errors and web requests, with search and CSV
+- **Security (optional):** world map of sign-ins, and reports of suspicious ones
+- **Activity and logs (optional):** sign-ins, failed sign-ins, opened and changed files, sharing, admin changes, Nextcloud errors and web requests, with search and CSV
 - **Alerts:** offline, repeated failed sign-ins, low disk, disk projected full, memory, CPU load, long maintenance mode, rejected token, open public links, updates
 - **Notifications:** ntfy, Discord, Slack, Teams, generic JSON webhook, SMTP
 - **Integrations:** Prometheus at `/metrics`, JSON at `/api/status`
@@ -53,7 +54,7 @@ Everything on the Settings page can also be set by an upper-case variable of the
 
 ## Logs
 
-Nextcloud's monitoring API has no logs, so a small forwarder on the Nextcloud server sends them. Open **Logs > Connect logs** and run the command it shows. It needs systemd, Python 3.7+ and root, and it:
+Nextcloud's monitoring API has no logs, so a small forwarder on the Nextcloud server sends them. Open **Activity > Connect logs** and run the command it shows. It needs systemd, Python 3.7+ and root, and it:
 
 - installs a service that only reads the log files, and connects out to NextMonitoring (no open port)
 - turns on Nextcloud's audit log: enables the `admin_audit` app and adds it to `log.condition`
@@ -67,6 +68,23 @@ Status: `systemctl status nextmonitoring-agent`. To remove the forwarder:
 ```bash
 curl -fsSL https://raw.githubusercontent.com/AndyXheli/NextMonitoring/main/agent/install.sh | sudo sh -s -- --uninstall
 ```
+
+### Suspicious sign-ins
+
+Checked every 20 seconds once logs arrive, listed under **Security**, and sent as notifications:
+
+| Report | When |
+|---|---|
+| Signed in after many failures | 5 or more failures for that user from the same address in the hour before |
+| Right password, failed second step | 3 or more failed two-factor attempts in an hour |
+| Sign-in from an unexpected country | Only if you list your countries in Settings > Security |
+| First sign-in from a new country | The user signed in only from other countries before. "It was them" makes the country known |
+| Two places too far apart | Over 1,000 km apart, faster than 1,000 km/h. VPNs cause this too |
+| One address trying many accounts | 4 or more accounts in an hour |
+
+A user's first country is taken as normal, so check the country table once after connecting. These are hints, not proof, and nothing is blocked.
+
+Places come from the [DB-IP](https://db-ip.com) City Lite database (CC BY 4.0). The container downloads it monthly (about 120 MB) and looks addresses up locally; it sends no addresses anywhere. Country outlines: Natural Earth.
 
 ## Prometheus
 

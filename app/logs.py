@@ -124,8 +124,24 @@ def prune(days, max_rows=2_000_000):
         c.execute("DELETE FROM logs WHERE id<=(SELECT MAX(id) FROM logs)-?", (max_rows,))
 
 
-def where(sid, start, end, kind=None, q=None, failed=False):
+def has_audit(c, sid):
+    return bool(c.execute("SELECT 1 FROM logs WHERE server_id=? AND source='audit' LIMIT 1", (sid,)).fetchone())
+
+
+def signin_source(c, sid, start, end):
+    """The audit log if it is there. Without it, the main log still has the failures."""
+    return "audit" if has_audit(c, sid) else "nextcloud"
+
+
+def where(sid, start, end, kind=None, q=None, failed=False, tab=None, level=None):
     sql, a = "server_id=? AND ts>=? AND ts<?", [sid, start, end]
+    if tab == "logs":  # what Nextcloud and the web server logged themselves
+        sql += " AND source IN ('nextcloud','web')"
+    elif tab == "activity":  # what people did
+        with db.connect() as c:
+            sql += " AND source='audit'" if has_audit(c, sid) else " AND source='nextcloud' AND kind='signin'"
+    if level is not None:
+        sql, a = sql + " AND level>=?", a + [level]
     if kind in KINDS:
         sql, a = sql + " AND kind=?", a + [kind]
     if failed:
@@ -137,8 +153,8 @@ def where(sid, start, end, kind=None, q=None, failed=False):
     return sql, a
 
 
-def find(sid, start, end, kind=None, q=None, failed=False, before=None, limit=100):
-    sql, a = where(sid, start, end, kind, q, failed)
+def find(sid, start, end, before=None, limit=100, **f):
+    sql, a = where(sid, start, end, **f)
     if before:
         sql, a = sql + " AND (ts,id)<(?,?)", a + list(before)
     with db.connect() as c:
@@ -146,8 +162,8 @@ def find(sid, start, end, kind=None, q=None, failed=False, before=None, limit=10
             f"SELECT id,ts,kind,action,level,user,ip,target,detail,agent FROM logs WHERE {sql} ORDER BY ts DESC, id DESC LIMIT ?", a + [limit])]
 
 
-def histogram(sid, start, end, kind, q, failed, n=80):
-    sql, a = where(sid, start, end, kind, q, failed)
+def histogram(sid, start, end, n=80, **f):
+    sql, a = where(sid, start, end, **f)
     step, out = (end - start) / n, [0] * n
     with db.connect() as c:
         for b, k in c.execute(f"SELECT CAST((ts-?)/? AS INTEGER), COUNT(*) FROM logs WHERE {sql} GROUP BY 1", [start, step] + a):
@@ -170,10 +186,11 @@ def overview(sid, start, end):
         kinds = {r[0]: r[1] for r in c.execute(f"SELECT kind, COUNT(*) {base} GROUP BY kind", a)}
         one = lambda cond: c.execute(f"SELECT COUNT(*) {base} AND {cond}", a).fetchone()[0]
         top = lambda col, cond, order="n": [dict(r) for r in c.execute(
-            f"SELECT {col} name, COUNT(*) n {base} AND {cond} AND {col} IS NOT NULL GROUP BY {col} ORDER BY {order} DESC LIMIT 6", a)]
-        src = c.execute(f"SELECT source {base} AND kind='signin' AND action IN (?,?) GROUP BY source ORDER BY COUNT(*) DESC LIMIT 1", (*a, *FAILED)).fetchone()
-        src = src[0] if src else "audit"  # comes from the database, one of three fixed names
+            f"SELECT {col} name, COUNT(*) n {base} AND {cond} AND {col} IS NOT NULL GROUP BY 1 ORDER BY {order} DESC LIMIT 6", a)]
+        src = signin_source(c, *a)
         return {"kinds": kinds, "signins": one("kind='signin' AND action='Signed in'"), "failed": failed_count(c, *a),
-                "errors": one("kind='system' AND level>=3"),
+                "errors": one("source='nextcloud' AND level>=3"), "warnings": one("source='nextcloud' AND level=2"),
+                "requests": one("source='web'"), "entries": one("source='nextcloud'"),
+                "problems": top("COALESCE(target, action)", "source='nextcloud' AND level>=2"),
                 "users": top("user", "kind='file'"),
                 "failed_ips": top("ip", f"kind='signin' AND source='{src}' AND action IN ('Failed sign-in','Failed two-factor')")}

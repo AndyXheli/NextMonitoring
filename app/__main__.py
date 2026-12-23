@@ -1,8 +1,9 @@
 from waitress import serve
 
-from . import config, db, monitor, web
+from . import config, db, geo, monitor, web
 
 db.init()
+geo.load()
 web.ensure_password()
 web.seed_from_env()
 monitor.start()

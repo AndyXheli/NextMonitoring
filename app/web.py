@@ -12,7 +12,7 @@ from datetime import datetime, timedelta
 
 from flask import Flask, Response, abort, jsonify, request, send_from_directory
 
-from . import __version__, config, db, logs, monitor, nextcloud, notify, report
+from . import __version__, config, db, geo, logs, monitor, nextcloud, notify, report, security
 
 app = Flask(__name__, static_folder="static", static_url_path="/static")
 app.config["MAX_CONTENT_LENGTH"] = 256 * 1024
@@ -132,6 +132,7 @@ def public(s):
 @app.get("/api/status")
 def status():
     return jsonify(version=__version__, tz=str(config.TZ), servers=[public(s) for s in db.servers()],
+                   findings=[f | {"server_id": s["id"]} for s in db.servers() if s["log_key"] for f in security.listing(s["id"], open_only=True, limit=50)],
                    alerts=[a for a in db.alerts() if not a["closed"]])
 
 
@@ -235,8 +236,9 @@ def new_log_key(sid):
 def drop_log_key(sid):
     need(sid)
     with db.connect() as c:
-        c.execute("UPDATE servers SET log_key=NULL, agent_seen=NULL, agent_files=NULL WHERE id=?", (sid,))
-        c.execute("DELETE FROM logs WHERE server_id=?", (sid,))
+        c.execute("UPDATE servers SET log_key=NULL, agent_seen=NULL, agent_files=NULL, scan_id=NULL WHERE id=?", (sid,))
+        for t in ("logs", "findings", "places"):
+            c.execute(f"DELETE FROM {t} WHERE server_id=?", (sid,))
     return jsonify(ok=True)
 
 
@@ -262,7 +264,14 @@ def ingest():
 
 def log_filter():
     a = request.args
-    return dict(kind=a.get("kind"), q=(a.get("q") or "").strip()[:200], failed=a.get("failed") == "1")
+    return dict(kind=a.get("kind"), q=(a.get("q") or "").strip()[:200], failed=a.get("failed") == "1",
+                tab=a.get("tab"), level=a.get("level", type=int))
+
+
+def with_place(rows, key="ip"):
+    for r in rows:
+        r["place"] = geo.label(geo.lookup(r[key])) if r[key] else None
+    return rows
 
 
 @app.get("/api/servers/<int:sid>/logs")
@@ -279,10 +288,29 @@ def get_logs(sid):
             raise ValueError("Invalid position")
     out = {"entries": logs.find(sid, start, end, before=before, limit=101, **f)}
     out["more"] = len(out["entries"]) > 100
-    out["entries"] = out["entries"][:100]
+    out["entries"] = with_place(out["entries"][:100])
     if not before:
-        out |= {"overview": logs.overview(sid, start, end), "histogram": logs.histogram(sid, start, end - 300, **f)}
+        o = logs.overview(sid, start, end)
+        with_place(o["failed_ips"], "name")
+        out |= {"overview": o, "histogram": logs.histogram(sid, start, end - 300, **f)}
     return jsonify(out)
+
+
+@app.get("/api/servers/<int:sid>/security")
+def get_security(sid):
+    need(sid)
+    start, end = period()
+    return jsonify(security.origins(sid, start, end + 300) | {
+        "findings": security.listing(sid, start), "watching": db.settings()["watch_signins"] == "yes",
+        "geo": {"ready": geo.ready(), "edition": geo.edition(), "error": geo.status["error"]}})
+
+
+@app.post("/api/findings/<int:fid>")
+def review_finding(fid):
+    v = body().get("verdict")
+    if v not in ("mine", "dismissed"):
+        raise ValueError("Choose a verdict")
+    return jsonify(ok=True) if security.review(fid, v) else abort(404)
 
 
 @app.get("/api/servers/<int:sid>/logs.csv")
@@ -293,9 +321,9 @@ def logs_csv(sid):
     safe = lambda v: "'" + v if isinstance(v, str) and v[:1] in ("=", "+", "-", "@", "\t", "\r") else v
     out = io.StringIO()
     w = csv.writer(out)
-    w.writerow(["time", "type", "action", "user", "ip", "target", "detail", "client"])
-    for r in logs.find(sid, start, end + 300, limit=100_000, **f):
-        w.writerow([config.local(r["ts"]).isoformat()] + [safe(r[k]) for k in ("kind", "action", "user", "ip", "target", "detail", "agent")])
+    w.writerow(["time", "type", "action", "user", "ip", "place", "target", "detail", "client"])
+    for r in with_place(logs.find(sid, start, end + 300, limit=100_000, **f)):
+        w.writerow([config.local(r["ts"]).isoformat()] + [safe(r[k]) for k in ("kind", "action", "user", "ip", "place", "target", "detail", "agent")])
     return Response(out.getvalue(), mimetype="text/csv", headers={"Content-Disposition": 'attachment; filename="nextcloud-logs.csv"'})
 
 

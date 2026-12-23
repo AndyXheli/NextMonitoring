@@ -1,6 +1,7 @@
 """Settings: each one has a default, can be seeded by an env var of the same
 name in upper case, and can be overridden in the web UI (UI value wins)."""
 import os
+import re
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
@@ -34,6 +35,9 @@ SCHEMA = [
     ("maintenance_minutes", "Maintenance mode longer than (minutes)", "num", 60, "Alert rules", ""),
     ("failed_logins", "Failed sign-ins in 10 minutes above", "num", 10, "Alert rules", "Needs the log forwarder."),
     ("open_links", "Public links without password above", "num", None, "Alert rules", "Off by default."),
+
+    ("watch_signins", "Report suspicious sign-ins", "select", "yes", "Security", ["yes", "no"]),
+    ("expected_countries", "Only expect sign-ins from", "text", None, "Security", "Two-letter country codes, such as US, AL. Any other country is reported as critical. Blank: only countries new to a user are reported."),
 
     ("notify_level", "Send alerts from", "select", "warning", "Notifications", ["info", "warning", "critical"]),
     ("webhook_type", "Webhook format", "select", "ntfy", "Notifications", ["ntfy", "discord", "slack", "teams", "json"]),
@@ -73,6 +77,11 @@ def coerce(key, value):
     value = str(value).strip()
     if kind == "select" and value not in extra:
         raise ValueError(f"{label}: choose one of {', '.join(extra)}")
+    if key == "expected_countries":
+        codes = [c.upper() for c in re.split(r"[\s,;]+", value) if c]
+        if any(not re.fullmatch("[A-Z]{2}", c) for c in codes):
+            raise ValueError(f"{label}: use two-letter country codes, separated by commas")
+        return ", ".join(dict.fromkeys(codes))
     if key == "webhook_url" and not value.startswith(("http://", "https://")):
         raise ValueError(f"{label}: must start with http:// or https://")
     return value

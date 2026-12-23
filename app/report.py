@@ -6,7 +6,7 @@ import time
 from datetime import datetime, timedelta
 from html import escape
 
-from . import db, logs, notify
+from . import db, geo, logs, notify
 from .config import TZ, local
 
 
@@ -130,9 +130,17 @@ def server_section(srv, start, end, st):
         rows = "".join(f"<tr><td>{n}</td><td>{count(v)}</td></tr>" for n, v in (
             ("Sign-ins", lo["signins"]), ("Failed sign-ins", lo["failed"]), ("File events", lo["kinds"].get("file", 0)),
             ("Sharing events", lo["kinds"].get("share", 0)), ("Errors in the Nextcloud log", lo["errors"])))
-        names = lambda items: ", ".join(f"{e(i['name'])} ({count(i['n'])})" for i in items) or "None"
+        place = lambda n: f", {e(geo.label(geo.lookup(n)))}" if geo.lookup(n) else ""
+        names = lambda items: ", ".join(f"{e(i['name'])}{place(i['name'])} ({count(i['n'])})" for i in items) or "None"
         body += (f"<h3>Access</h3><table>{rows}</table><p>Most file activity: {names(lo['users'])}</p>"
                  f"<p>Failed sign-ins by address: {names(lo['failed_ips'])}</p>")
+        from . import security
+        odd = security.listing(srv["id"], start, end, limit=50)
+        where = ", ".join(f"{e(k['code'])} ({count(k['ok'])} in, {count(k['bad'])} failed)" for k in security.origins(srv["id"], start, end)["countries"][:12])
+        body += f"<p>Sign-in attempts by country: {where or 'None'}</p><h3>Suspicious sign-ins</h3>" + (
+            "<div class='wrap'><table class='l'><tr><th>Time</th><th>Severity</th><th>What happened</th><th>Reviewed</th></tr>" + "".join(
+                f"<tr><td>{stamp(f['ts'])}</td><td>{e(f['severity'].capitalize())}</td><td><strong>{e(f['title'])}.</strong> {e(f['message'])}</td>"
+                f"<td>{ {'mine': 'Known user', 'dismissed': 'Dismissed'}.get(f['verdict'], 'Not yet')}</td></tr>" for f in odd) + "</table></div>" if odd else "<p>None found.</p>")
     end_now = end > time.time() - 2 * 86400
     if end_now:
         up = json.loads(srv["updates"] or "{}")

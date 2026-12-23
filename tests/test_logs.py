@@ -70,7 +70,7 @@ def test_ingest_query_alert(srv):
     assert send(k, batch).status_code == 200 and send(k, batch).status_code == 200  # a retry adds nothing
     r = c.get(f"/api/servers/{srv}/logs?hours=1", auth=AUTH).json
     assert len(r["entries"]) == 25 and r["overview"]["failed"] == 12 and sum(r["histogram"]["counts"]) == 25
-    assert r["overview"]["failed_ips"] == [{"name": "203.0.113.9", "n": 12}] and r["overview"]["users"] == [{"name": "andy", "n": 1}]
+    assert r["overview"]["failed_ips"] == [{"name": "203.0.113.9", "n": 12, "place": "Local network"}] and r["overview"]["users"] == [{"name": "andy", "n": 1}]
     q = lambda s: len(c.get(f"/api/servers/{srv}/logs?hours=1&{s}", auth=AUTH).json["entries"])
     assert q("q=50%25_") == 1 and q("q=5__off") == 0 and q("kind=file") == 1 and q("failed=1") == 24
     poll(srv)

@@ -5,9 +5,8 @@ import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 
-from . import db, logs, nextcloud, notify, report
+from . import db, geo, logs, nextcloud, notify, report, security
 
-LEVELS = ["info", "warning", "critical"]
 AUTH_BACKOFF = 900  # repeated bad tokens trip Nextcloud's brute-force protection
 _locks, _fails, _forecast, _next = {}, {}, {}, {}
 _guard = threading.Lock()
@@ -150,7 +149,7 @@ def set_alert(srv, kind, firing, sev, text, now, st):
             sev, text = row["severity"], f"{row['message']}\nLasted {report.duration(now - row['opened'])}."
         else:
             return
-    if LEVELS.index(sev) >= LEVELS.index(st["notify_level"]):
+    if notify.wanted(sev, st):
         notify.queue(f"{srv['name']}: {'resolved' if not firing else sev}", text)
 
 
@@ -162,7 +161,7 @@ def housekeeping(st):
 
 
 def loop(stop):
-    pool, last_house = ThreadPoolExecutor(8), 0
+    pool, last_house, last_scan = ThreadPoolExecutor(8), 0, 0
 
     def guarded(fn, *a):
         try:
@@ -174,8 +173,9 @@ def loop(stop):
         now = time.time()
 
         def tick():
-            nonlocal last_house
-            for s in db.servers():
+            nonlocal last_house, last_scan
+            servers = db.servers()
+            for s in servers:
                 if now >= _next.get(s["id"], 0):
                     _next[s["id"]] = now + 30  # poll() sets the real time
                     pool.submit(guarded, poll, s)
@@ -184,6 +184,13 @@ def loop(stop):
                 st = db.settings()
                 guarded(housekeeping, st)
                 guarded(report.scheduled, st)
+            if now - last_scan > 20 and any(s["log_key"] for s in servers):
+                last_scan = now
+                pool.submit(guarded, geo.refresh)  # returns at once unless a new edition is due
+                st = db.settings()
+                if st["watch_signins"] == "yes":
+                    for s in servers:
+                        guarded(security.scan, s, st)
             guarded(notify.drain)
         guarded(tick)
         stop.wait(2)

@@ -10,6 +10,8 @@ import requests
 
 from . import db
 
+LEVELS = ["info", "warning", "critical"]
+
 
 def channels(st):
     out = []
@@ -18,6 +20,10 @@ def channels(st):
     if st["smtp_host"] and st["smtp_from"] and st["smtp_to"]:
         out.append("email")
     return out
+
+
+def wanted(severity, st):
+    return LEVELS.index(severity) >= LEVELS.index(st["notify_level"])
 
 
 def queue(subject, body, report_id=None, only=None):

@@ -131,8 +131,9 @@ function frame(st) {
   const s = st.servers.find(x => x.id === current) || st.servers[0];
   current = s ? s.id : 0;
   root.dataset.state = s?.state || '';
-  const n = st.alerts.filter(a => a.severity !== 'info').length, el = $('#alert-count');
-  el.hidden = !n; el.textContent = n; el.setAttribute('aria-label', `${n} open`);
+  const badge = (el, n, what) => { el.hidden = !n; el.textContent = n; el.setAttribute('aria-label', `${n} ${what}`); };
+  badge($('#alert-count'), st.alerts.filter(a => a.severity !== 'info').length, 'open');
+  badge($('#finding-count'), st.findings.length, 'to review');
   $('#servers').hidden = st.servers.length < 2;
   if (st.servers.length > 1) $('#servers').replaceChildren(h('select', {'aria-label': 'Server', onchange: e => { current = +e.target.value; store.set('server', current); go(); }},
     st.servers.map(x => h('option', {value: x.id, selected: x.id === current}, x.name + (x.state && x.state !== 'up' ? ` (${STATE[x.state].toLowerCase()})` : '')))));
@@ -144,9 +145,9 @@ async function overview(id) {
   if (id !== visit) return;
   const s = frame(st);
   if (!s) return main.replaceChildren(h('div', {class: 'page'}, h('h1', null, 'Connect your Nextcloud'), h('p', {class: 'muted', style: 'margin-top:8px'}, 'Statistics start collecting as soon as the first server is added.'), serverForm()));
-  const [hist, recent] = await Promise.all([api(`/servers/${s.id}/history?hours=${hours}`), s.logs ? api(`/servers/${s.id}/logs?hours=24`) : null]);
+  const [hist, recent] = await Promise.all([api(`/servers/${s.id}/history?hours=${hours}`), s.logs ? api(`/servers/${s.id}/logs?hours=24&tab=activity`) : null]);
   if (id !== visit) return;
-  const d = hist.series, L = s.latest, I = s.info, U = s.updates, open = st.alerts.filter(a => a.server_id === s.id);
+  const d = hist.series, L = s.latest, I = s.info, U = s.updates, open = [...st.findings.filter(f => f.server_id === s.id).map(f => ({severity: f.severity, opened: f.ts, message: h('span', null, h('a', {href: '#/security'}, f.title), ` ${f.user || f.ip || ''}`)})), ...st.alerts.filter(a => a.server_id === s.id)];
   const m = METRICS.find(x => x.id === metric) || METRICS[0];
   const lasting = s.since ? ` for ${lasted(Date.now() / 1000 - s.since)}` : '';
   const line = !s.state ? 'Waiting for the first poll' : s.state === 'up' ? `Online${lasting}. Nextcloud ${I.version}` : `${STATE[s.state]}${lasting}. ${s.state === 'maintenance' ? '' : s.error || ''}`;
@@ -173,9 +174,9 @@ async function overview(id) {
         h('span', {class: 'name'}, x.name), h('b', null, x.now(L)), h('span', null, x.sub(L, I, hist) || '\u00a0'), spark(d[x.lines[0][0]])))),
       h('div', {class: 'split'},
         h('section', null, h('h2', null, 'Needs attention'), open.length ? h('ul', {class: 'list'}, open.map(a => h('li', null, sev(a.severity), h('span', null, a.message), h('time', null, ago(a.opened))))) : h('p', {class: 'muted'}, 'Nothing right now.')),
-        h('section', null, h('div', {class: 'row between'}, h('h2', null, 'Recent activity'), recent && h('a', {href: '#/logs', style: 'margin-top:26px'}, 'All logs')),
+        h('section', null, h('div', {class: 'row between'}, h('h2', null, 'Recent activity'), recent && h('a', {href: '#/activity', style: 'margin-top:26px'}, 'All activity')),
           recent ? recent.entries.length ? h('ul', {class: 'list'}, recent.entries.slice(0, 6).map(e => h('li', null, h('strong', {class: e.action.startsWith('Failed') ? 'danger' : null}, e.action), h('span', {class: 'ell'}, [e.user, e.target].filter(Boolean).join(': ') || e.ip || ''), h('time', null, ago(e.ts))))) : h('p', {class: 'muted'}, 'No entries in the last 24 hours.')
-            : h('p', {class: 'muted'}, 'See who signs in and which files are opened. ', h('a', {href: '#/logs'}, 'Connect the Nextcloud logs')))),
+            : h('p', {class: 'muted'}, 'See who signs in and which files are opened. ', h('a', {href: '#/activity'}, 'Connect the Nextcloud logs')))),
       ...(I.version ? [h('h2', null, 'Server details'),
       h('div', {class: 'specs'},
         kv('Updates', [['Nextcloud', U ? (U.core ? U.core + ' available' : 'Up to date') : 'Not checked yet'], ['Installed apps', U && count(U.installed)], ['App updates', U && (appList.length ? count(appList.length) : 'None')], ...(appList || []), ['Checked', U && ago(s.updates_at)]]),
@@ -191,8 +192,13 @@ async function overview(id) {
 }
 
 /* ---------- logs ---------- */
-const KIND = {'': 'Everything', signin: 'Sign-ins', file: 'Files', share: 'Sharing', admin: 'Admin', system: 'Nextcloud log', web: 'Web requests'};
-const filter = {kind: '', q: '', failed: false};
+// Activity is what people did (audit log). Logs is what Nextcloud and the web server reported.
+const TABS = {
+  activity: {title: 'Activity', about: 'See who signs in, which files are opened and changed, and what is shared.', chips: {'': 'Everything', signin: 'Sign-ins', failed: 'Failed sign-ins', file: 'Files', share: 'Sharing', admin: 'Admin'}},
+  logs: {title: 'Logs', about: 'See errors and warnings from Nextcloud, and web requests if you add your web server’s access log.', chips: {'': 'Everything', error: 'Errors', warning: 'Warnings and errors', web: 'Web requests'}},
+};
+const CHIP = {signin: 'kind=signin', failed: 'failed=1', file: 'kind=file', share: 'kind=share', admin: 'kind=admin', error: 'level=3', warning: 'level=2', web: 'kind=web'};
+const filter = {activity: {chip: '', q: ''}, logs: {chip: '', q: ''}};
 const sh = v => `'${v.replaceAll("'", "'\\''")}'`;
 
 async function connectLogs(s) {
@@ -208,26 +214,34 @@ async function connectLogs(s) {
     h('p', {class: 'muted', style: 'margin:14px 0 0'}, 'The key is shown only this once. The command installs a small read-only service and turns on Nextcloud’s audit log. If Nextcloud is not in /var/www/nextcloud, add --nextcloud and its folder.'));
 }
 
-async function logsPage(id) {
+// Shared by the pages that need the forwarder. True when it still has to be connected.
+function needsForwarder(s, title, about) {
+  if (!s) { main.replaceChildren(h('div', {class: 'page'}, title, h('p', null, h('a', {href: '#/'}, 'Add a server first')))); return true; }
+  if (s.logs && s.agent_seen) return false;
+  const box = h('div');
+  main.replaceChildren(h('div', {class: 'page'}, title, h('p', {style: 'margin-top:10px'}, about + ' Nextcloud keeps this in log files that its monitoring API does not offer, so a small service on the Nextcloud server sends them here.'),
+    s.logs && h('p', {class: 'muted'}, `Waiting for the first contact from ${s.name}. If the command is lost, create a new one; the old key then stops working.`),
+    h('button', {class: s.logs ? null : 'primary', onclick: act(async () => box.replaceChildren(await connectLogs(s)))}, s.logs ? 'Create a new command' : 'Connect logs'), box));
+  return true;
+}
+function forwarderNotes(s) {
+  const quiet = Date.now() / 1000 - s.agent_seen > 1200, gone = Object.entries(s.agent_files).filter(([, ok]) => !ok).map(([p]) => p);
+  return [quiet && h('p', {class: 'danger', style: 'margin-top:10px'}, `Nothing heard from the log forwarder since ${when(s.agent_seen)}. On the Nextcloud server, check: systemctl status nextmonitoring-agent`),
+    gone.length > 0 && h('p', {class: 'danger', style: 'margin-top:10px'}, `Not found yet: ${gone.join(' and ')}. Nextcloud creates a log file with its first entry.`)].filter(Boolean);
+}
+const jump = (tab, q) => { filter[tab] = {chip: '', q}; location.hash = '#/' + tab; };
+
+const entriesPage = tab => async id => {
   const st = await api('/status');
   if (id !== visit) return;
-  const s = frame(st), wrap = h('div', {class: 'page'});
-  const title = h('h1', null, 'Logs');
-  if (!s) { main.replaceChildren(h('div', {class: 'page'}, title, h('p', null, h('a', {href: '#/'}, 'Add a server first')))); return; }
-  const setup = async box => box.replaceChildren(await connectLogs(s));
-  if (!s.logs || !s.agent_seen) {
-    const box = h('div');
-    main.replaceChildren(h('div', {class: 'page'}, title, h('p', {style: 'margin-top:10px'}, 'See sign-ins, failed sign-ins, opened and changed files, sharing, and errors. Nextcloud keeps these in log files that its monitoring API does not offer, so a small service on the Nextcloud server sends them here.'),
-      s.logs && h('p', {class: 'muted'}, `Waiting for the first contact from ${s.name}. If the command is lost, create a new one; the old key then stops working.`),
-      h('button', {class: s.logs ? null : 'primary', onclick: act(() => setup(box))}, s.logs ? 'Create a new command' : 'Connect logs'), box));
-    return;
-  }
-  const qs = () => `hours=${hours}&kind=${filter.kind}&q=${encodeURIComponent(filter.q)}&failed=${filter.failed ? 1 : 0}`;
+  const T = TABS[tab], f = filter[tab], s = frame(st), title = h('h1', null, T.title);
+  if (needsForwarder(s, title, T.about)) return;
+  const qs = () => `hours=${hours}&tab=${tab}&q=${encodeURIComponent(f.q)}&${CHIP[f.chip] || ''}`;
   const list = h('div'), top = h('div'), bars = h('div'), more = h('button', {style: 'margin-top:18px'}, 'Load older entries'), csv = h('a', {class: 'button'}, 'Download CSV');
   let last, day, seq = 0;
   const entry = e => {
-    const bad = e.action.startsWith('Failed') || (e.kind === 'system' && e.level >= 3) || (e.kind === 'web' && e.level >= 3), rows = [['User', e.user], ['Address', e.ip], ['Request', e.detail], ['Client', e.agent], ['Target', e.target]].filter(r => r[1]);
-    return h('details', {class: 'log'}, h('summary', null, h('time', null, new Date(e.ts * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false})), h('span', {class: 'act ell' + (bad ? ' bad' : '')}, e.action), h('span', {class: 'who ell'}, e.user || ''), h('span', {class: 'what ell'}, e.target || h('span', {class: 'narrow'}, e.user || '')), h('span', {class: 'ip'}, e.ip || '')),
+    const bad = e.action.startsWith('Failed') || (['system', 'web'].includes(e.kind) && e.level >= 3), rows = [['User', e.user], ['Address', e.ip && [e.ip, e.place].filter(Boolean).join(', ')], ['Request', e.detail], ['Client', e.agent], ['Message', e.target]].filter(r => r[1]);
+    return h('details', {class: 'log'}, h('summary', null, h('time', null, new Date(e.ts * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false})), h('span', {class: 'act ell' + (bad ? ' bad' : '')}, e.action), h('span', {class: 'who ell'}, e.user || ''), h('span', {class: 'what ell'}, e.target || h('span', {class: 'narrow'}, e.user || '')), h('span', {class: 'ip ell', title: e.ip}, e.place && e.place !== 'Local network' ? e.place : e.ip || '')),
       h('dl', null, rows.map(([k, v]) => [h('dt', null, k), h('dd', null, v)])));
   };
   const add = entries => { for (const e of entries) {
@@ -235,32 +249,87 @@ async function logsPage(id) {
     if (dd !== day) list.append(h('div', {class: 'day', role: 'heading', 'aria-level': 2}, day = dd));
     list.append(entry(e)); last = e;
   } };
-  const people = (name, items, empty) => h('section', null, h('h3', null, name), items.length ? h('table', {class: 'kv'}, items.map(i => h('tr', null, h('th', null, h('button', {class: 'link', style: 'padding-left:0', onclick: () => { search.value = filter.q = i.name; load(); }}, i.name)), h('td', null, count(i.n))))) : h('p', {class: 'muted', style: 'margin-top:6px'}, empty));
+  const tops = (name, items, empty) => h('section', null, h('h3', null, name), items.length ? h('table', {class: 'kv'}, items.map(i => h('tr', null, h('th', null, h('button', {class: 'link wrap', onclick: () => { search.value = f.q = i.name.slice(0, 200); load().catch(x => toast(x.message)); }}, i.name), i.place && h('span', {class: 'muted'}, ' ' + i.place)), h('td', null, count(i.n))))) : h('p', {class: 'muted', style: 'margin-top:6px'}, empty));
   async function load() {
     const mine = ++seq, r = await api(`/servers/${s.id}/logs?${qs()}`);
     if (id !== visit || mine !== seq) return;
     const o = r.overview, H = r.histogram, max = Math.max(1, ...H.counts), total = H.counts.reduce((a, b) => a + b, 0);
     const num = (n, t, bad) => h('div', {class: bad && n ? 'bad' : null}, h('b', null, count(n)), t);
-    top.replaceChildren(h('div', {class: 'totals'}, num(o.signins, 'sign-ins'), num(o.failed, 'failed sign-ins', true), num(o.kinds.file || 0, 'file events'), num(o.kinds.share || 0, 'sharing events'), num(o.errors, 'Nextcloud errors', true)),
-      h('div', {class: 'split', style: 'margin-top:26px'}, people('Most file activity', o.users, 'No file events in this period.'), people('Failed sign-ins by address', o.failed_ips, 'None in this period.')));
+    top.replaceChildren(...(tab === 'activity' ? [
+      h('div', {class: 'totals'}, num(o.signins, 'sign-ins'), num(o.failed, 'failed sign-ins', true), num(o.kinds.file || 0, 'file events'), num(o.kinds.share || 0, 'sharing events'), num(o.kinds.admin || 0, 'admin changes')),
+      h('div', {class: 'split', style: 'margin-top:26px'}, tops('Most file activity', o.users, 'No file events in this period.'), tops('Failed sign-ins by address', o.failed_ips, 'None in this period.'))
+    ] : [
+      h('div', {class: 'totals'}, num(o.errors, 'errors', true), num(o.warnings, 'warnings'), num(o.entries, 'Nextcloud entries'), num(o.requests, 'web requests')),
+      h('div', {style: 'margin-top:26px'}, tops('Most frequent problems', o.problems, 'No warnings or errors in this period.'))]));
     bars.replaceChildren(h('div', {class: 'bars', role: 'img', 'aria-label': `${count(total)} matching entries over time`}, H.counts.map((n, i) => h('i', {style: `height:${n ? Math.max(3, 100 * n / max) : 0}%`, title: `${when(H.start + i * H.step)}: ${count(n)}`}))),
       h('div', {class: 'row between muted', style: 'font-size:14px'}, h('span', null, when(H.start)), h('span', null, `${count(total)} matching entries`), h('span', null, 'Now')));
     list.replaceChildren(); day = last = null;
     if (r.entries.length) add(r.entries); else list.append(h('p', {class: 'muted', style: 'margin-top:20px'}, 'No entries match. Try a longer time range or another filter.'));
     more.hidden = !r.more; csv.href = `/api/servers/${s.id}/logs.csv?${qs()}`;
-    segs.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.k === filter.kind)));
+    segs.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.k === f.chip)));
   }
   more.onclick = act(async () => { const r = await api(`/servers/${s.id}/logs?${qs()}&before=${last.ts}:${last.id}`); add(r.entries); more.hidden = !r.more; });
-  let wait; const search = h('input', {type: 'search', value: filter.q, placeholder: 'Search user, address, file or message', 'aria-label': 'Search logs', oninput: () => { clearTimeout(wait); wait = setTimeout(() => { filter.q = search.value; load().catch(x => toast(x.message)); }, 300); }});
-  const segs = h('div', {class: 'seg', role: 'group', 'aria-label': 'Type'}, Object.entries(KIND).map(([k, t]) => h('button', {'data-k': k, onclick: act(() => { filter.kind = k; return load(); })}, t)));
-  const failed = h('label', null, h('input', {type: 'checkbox', checked: filter.failed, onchange: e => { filter.failed = e.target.checked; load().catch(x => toast(x.message)); }}), 'Only failed sign-ins');
-  const quiet = Date.now() / 1000 - s.agent_seen > 1200, gone = Object.entries(s.agent_files).filter(([, ok]) => !ok).map(([p]) => p);
-  wrap.append(...[h('div', {class: 'row between'}, title, h('div', {class: 'row'}, ranges(RANGES.slice(0, 3), () => logsPage(id)), csv)),
-    quiet && h('p', {class: 'danger', style: 'margin-top:10px'}, `Nothing heard from the log forwarder since ${when(s.agent_seen)}. On the Nextcloud server, check: systemctl status nextmonitoring-agent`),
-    gone.length > 0 && h('p', {class: 'danger', style: 'margin-top:10px'}, `Not found yet: ${gone.join(' and ')}. Nextcloud creates a log file with its first entry.`),
-    top, h('div', {class: 'filters row'}, segs, search, failed), bars, list, more].filter(Boolean));
+  let wait; const search = h('input', {type: 'search', value: f.q, placeholder: tab === 'activity' ? 'Search user, address or file' : 'Search messages, users, addresses', 'aria-label': 'Search', oninput: () => { clearTimeout(wait); wait = setTimeout(() => { f.q = search.value; load().catch(x => toast(x.message)); }, 300); }});
+  const segs = h('div', {class: 'seg', role: 'group', 'aria-label': 'Show'}, Object.entries(T.chips).map(([k, t]) => h('button', {'data-k': k, onclick: act(() => { f.chip = k; return load(); })}, t)));
+  const wrap = h('div', {class: 'page'}, h('div', {class: 'row between'}, title, h('div', {class: 'row'}, ranges(RANGES.slice(0, 3), go), csv)), forwarderNotes(s), top, h('div', {class: 'filters row'}, segs, search), bars, list, more);
   await load();
   if (id === visit) main.replaceChildren(wrap);
+};
+
+/* ---------- security ---------- */
+let world, mapShow = 'all';
+const countryName = c => { try { return c.length === 2 ? new Intl.DisplayNames([], {type: 'region'}).of(c) : c; } catch { return c; } };
+
+async function securityPage(id) {
+  const st = await api('/status');
+  if (id !== visit) return;
+  const s = frame(st), title = h('h1', null, 'Security');
+  if (needsForwarder(s, title, 'See where sign-ins come from and get told about suspicious ones.')) return;
+  const [d, w] = await Promise.all([api(`/servers/${s.id}/security?hours=${hours}`), world || fetch('/static/world.json').then(r => r.json())]);
+  if (id !== visit) return;
+  world = w;
+  const waiting = d.findings.filter(f => !f.verdict).sort((a, b) => (b.severity === 'critical') - (a.severity === 'critical')), done = d.findings.filter(f => f.verdict);
+  const review = (f, v, t) => h('button', {onclick: act(async () => { await api('/findings/' + f.id, 'POST', {verdict: v}); toast(v === 'mine' && f.code ? `${countryName(f.code)} is now known for ${f.user}` : 'Marked as reviewed'); await go(); })}, t);
+  const finding = f => h('li', {class: 'finding'}, h('div', null, h('div', {class: 'row'}, sev(f.severity), h('time', null, when(f.ts))), h('h3', null, f.title), h('p', null, f.message)),
+    f.verdict ? h('span', {class: 'muted'}, f.verdict === 'mine' ? 'Known user' : 'Dismissed') : h('div', {class: 'row'}, f.user && f.rule !== 'spray' && review(f, 'mine', 'It was them'), review(f, 'dismissed', 'Dismiss'), f.ip && h('button', {class: 'link', onclick: () => jump('activity', f.ip)}, 'Show activity')));
+  const size = p => mapShow === 'ok' ? p.ok : mapShow === 'bad' ? p.bad : p.ok + p.bad;
+  const total = {ok: d.countries.reduce((a, c) => a + c.ok, 0), bad: d.countries.reduce((a, c) => a + c.bad, 0)};
+  const picked = h('div', {class: 'picked', 'aria-live': 'polite'});
+  function pick(p) {
+    picked.replaceChildren(h('div', {class: 'row between'}, h('h3', null, p.name), h('button', {class: 'link', onclick: () => picked.replaceChildren()}, 'Close')),
+      h('p', {style: 'margin:4px 0 8px'}, `${count(p.ok)} sign-ins and ${count(p.bad)} failed from ${count(p.addresses)} ${p.addresses === 1 ? 'address' : 'addresses'}, last ${when(p.last)}`),
+      h('table', null, p.ips.map(i => h('tr', null, h('td', null, h('button', {class: 'link', style: 'padding-left:0', onclick: () => jump('activity', i.ip)}, i.ip)), h('td', null, i.users.join(', ')), h('td', null, `${count(i.ok)} in, ${count(i.bad)} failed`)))));
+  }
+  function map() {
+    const seen = new Set(d.countries.filter(c => size(c) > 0).map(c => c.code)), pts = d.spots.filter(p => p.x != null && size(p) > 0);
+    const max = Math.max(1, ...pts.map(size)), tip = h('div', {class: 'tip', hidden: true});
+    const svg = h('svg', {viewBox: `0 0 ${w.w} ${w.h}`, role: 'group', 'aria-label': 'World map of sign-in attempts'}, w.shapes.map(([c, p]) => h('path', {d: p, class: seen.has(c) ? 'land on' : 'land'})));
+    for (const p of [...pts].sort((a, b) => size(b) - size(a))) {
+      const text = `${p.name}: ${count(p.ok)} sign-ins, ${count(p.bad)} failed`, failedOnly = mapShow === 'bad' || (mapShow === 'all' && !p.ok);
+      const g = h('circle', {cx: p.x, cy: p.y, r: ((4 + 10 * Math.sqrt(size(p) / max)) * (innerWidth < 600 ? 1.7 : 1)).toFixed(1), class: failedOnly ? 'spot bad' : mapShow === 'all' && p.bad ? 'spot both' : 'spot', tabindex: 0, role: 'button', 'aria-label': text, onclick: () => pick(p), onkeydown: e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(p); } }});
+      const show = () => { const a = g.getBoundingClientRect(), b = box.getBoundingClientRect(), x = a.left - b.left + a.width / 2; tip.textContent = text; tip.hidden = false; tip.style.left = Math.max(0, Math.min(b.width - tip.offsetWidth, x - tip.offsetWidth / 2)) + 'px'; tip.style.top = Math.max(0, a.top - b.top - tip.offsetHeight - 6) + 'px'; };
+      g.addEventListener('pointerenter', show); g.addEventListener('focus', show); g.addEventListener('pointerleave', () => tip.hidden = true); g.addEventListener('blur', () => tip.hidden = true);
+      svg.append(g);
+    }
+    const box = h('div', {class: 'map'}, svg, tip);
+    return box;
+  }
+  const local = d.countries.find(c => c.code === 'Local network'), outside = d.countries.filter(c => c.code !== 'Local network' && c.code !== 'Unknown');
+  function hero() {
+    return h('header', {class: 'hero'}, h('div', {class: 'row between top'}, h('div', null, title, h('div', {class: 'sub'}, `${count(total.ok)} sign-ins and ${count(total.bad)} failed attempts from ${count(outside.length)} ${outside.length === 1 ? 'country' : 'countries'}`)), ranges(RANGES.slice(0, 3), go)),
+      h('div', {class: 'row between', style: 'margin-top:20px'}, h('div', {class: 'seg', role: 'group', 'aria-label': 'Show on the map'}, [['all', 'All attempts'], ['ok', 'Signed in'], ['bad', 'Failed']].map(([k, t]) => h('button', {'aria-pressed': String(k === mapShow), 'data-map': k, onclick: () => { mapShow = k; $('.hero').replaceWith(hero()); $(`[data-map=${k}]`).focus(); }}, t))),
+        h('div', {class: 'legend dots'}, h('span', {c: '#fff'}, 'Signed in'), h('span', {c: '#ffb3ac'}, 'Failed only'), h('span', {class: 'ring'}, 'Both'))),
+      map(),
+      h('div', {class: 'under'}, h('span', null, !d.geo.ready ? (d.geo.error ? 'The location database could not be downloaded. It is tried again every 6 hours.' : 'Downloading the location database. Places appear in a few minutes.') : !outside.length && local ? 'All attempts came from your local network. Behind a reverse proxy, set trusted_proxies in Nextcloud to see real addresses.' : 'Select a dot for its addresses. Locations are approximate.'), h('a', {href: 'https://db-ip.com', target: '_blank', rel: 'noopener', style: 'color:#fff'}, 'IP Geolocation by DB-IP')));
+  }
+  main.replaceChildren(hero(), picked,
+    h('div', {class: 'page', style: 'padding-top:0'}, forwarderNotes(s),
+      h('h2', null, waiting.length ? `To review (${waiting.length})` : 'To review'),
+      !d.watching ? h('p', {class: 'muted'}, 'Suspicious sign-in reports are turned off in ', h('a', {href: '#/settings'}, 'Settings'), '.') : waiting.length ? h('ul', {class: 'findings'}, waiting.map(finding)) : h('p', {class: 'muted'}, 'No suspicious sign-ins.'),
+      h('div', {class: 'split'},
+        h('section', null, h('h2', null, 'Countries'), d.countries.length ? h('table', null, h('tr', null, ['Country', 'Signed in', 'Failed', 'Addresses'].map(t => h('th', null, t))), d.countries.slice(0, 15).map(c => h('tr', null, h('td', null, countryName(c.code)), h('td', null, count(c.ok)), h('td', {class: c.bad ? 'danger' : null}, count(c.bad)), h('td', null, count(c.ips))))) : h('p', {class: 'muted'}, 'No sign-ins in this period.')),
+        h('section', null, h('h2', null, 'Last sign-in per user'), d.users.length ? h('table', null, h('tr', null, ['User', 'From', 'When'].map(t => h('th', null, t))), d.users.slice(0, 15).map(u => h('tr', null, h('td', null, h('button', {class: 'link', style: 'padding-left:0', onclick: () => jump('activity', u.user)}, u.user)), h('td', null, u.place || u.ip || ''), h('td', null, ago(u.ts))))) : h('p', {class: 'muted'}, 'No sign-ins in this period.'))),
+      done.length > 0 && [h('h2', null, 'Reviewed'), h('ul', {class: 'findings'}, done.slice(0, 20).map(finding))]));
 }
 
 function serverForm(s, done) {
@@ -347,7 +416,7 @@ async function settingsPage(id) {
 }
 
 /* ---------- routing ---------- */
-const pages = {'': overview, logs: logsPage, alerts: alertsPage, reports: reportsPage, settings: settingsPage};
+const pages = {'': overview, security: securityPage, activity: entriesPage('activity'), logs: entriesPage('logs'), alerts: alertsPage, reports: reportsPage, settings: settingsPage};
 async function go() {
   clearTimeout(timer);
   const id = ++visit, name = location.hash.replace(/^#\/?/, ''), page = pages[name] ? name : '';
@@ -355,7 +424,7 @@ async function go() {
   try { await pages[page](id); } catch (e) { if (id === visit && !main.children.length) main.replaceChildren(h('p', null, `Could not load this page: ${e.message}`)); else toast(e.message); }
   // refresh the live views, but not while someone is hovering a chart or filling in a form
   const again = () => { if (id !== visit) return; if (document.hidden || main.querySelector('form') || asTable || $('.tip:not([hidden])') || main.contains(document.activeElement)) timer = setTimeout(again, 5000); else go(); };
-  if (page === '' || page === 'alerts') timer = setTimeout(again, 60000);
+  if (['', 'alerts', 'security'].includes(page)) timer = setTimeout(again, 60000);
 }
 const THEMES = {'': 'Theme: auto', light: 'Theme: light', dark: 'Theme: dark'};
 const showTheme = () => $('#theme').textContent = THEMES[root.dataset.theme || ''];

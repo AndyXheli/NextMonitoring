@@ -67,11 +67,12 @@ def init():
             {", ".join(METRICS)}, {", ".join(f"{m} AS {m}_max" for m in METRICS)} FROM samples;
         """)
         have = {r["name"] for r in c.execute("PRAGMA table_info(servers)")}
-        for col in ("log_key TEXT", "agent_seen REAL", "agent_files TEXT"):  # added in 1.1
+        for col in ("log_key TEXT", "agent_seen REAL", "agent_files TEXT", "scan_id INTEGER"):  # added in 1.1 and 1.2
             if col.split()[0] not in have:
                 c.execute(f"ALTER TABLE servers ADD COLUMN {col}")
-        from . import logs
+        from . import logs, security
         logs.init(c)
+        security.init(c)
 
 
 def settings():
