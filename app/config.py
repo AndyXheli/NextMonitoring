@@ -24,12 +24,15 @@ SCHEMA = [
     ("raw_days", "Keep full-detail samples (days)", "int", 30, "Collection", "After this, only hourly averages remain."),
     ("hourly_days", "Keep hourly averages (days)", "int", 730, "Collection", ""),
 
+    ("log_days", "Keep log entries (days)", "int", 30, "Collection", "Only used when a server sends its logs."),
+
     ("down_after", "Offline after failed polls", "int", 2, "Alert rules", ""),
     ("disk_free_gb", "Free disk below (GB)", "num", 50, "Alert rules", "Blank turns a rule off."),
     ("disk_days", "Disk projected full within (days)", "num", 14, "Alert rules", "Based on the last 7 days of growth."),
     ("mem_pct", "Memory used above (%)", "num", 90, "Alert rules", "10-minute average."),
     ("load_pct", "CPU load above (% of cores)", "num", 100, "Alert rules", "15-minute load average. 100% means every core is busy."),
     ("maintenance_minutes", "Maintenance mode longer than (minutes)", "num", 60, "Alert rules", ""),
+    ("failed_logins", "Failed sign-ins in 10 minutes above", "num", 10, "Alert rules", "Needs the log forwarder."),
     ("open_links", "Public links without password above", "num", None, "Alert rules", "Off by default."),
 
     ("notify_level", "Send alerts from", "select", "warning", "Notifications", ["info", "warning", "critical"]),
@@ -49,7 +52,7 @@ SCHEMA = [
 ]
 BY_KEY = {s[0]: s for s in SCHEMA}
 LIMITS = {"poll_seconds": (30, 3600), "updates_hours": (1, 168), "raw_days": (9, 365),
-          "hourly_days": (30, 3650), "down_after": (1, 60), "smtp_port": (1, 65535),
+          "hourly_days": (30, 3650), "log_days": (1, 365), "down_after": (1, 60), "smtp_port": (1, 65535),
           "report_hour": (0, 23)}
 
 

@@ -42,131 +42,225 @@ function ago(t) { const s = Date.now() / 1000 - t; return s < 90 ? 'just now' : 
 function lasted(s) { const m = Math.floor(s / 60); return m < 1 ? 'under a minute' : m < 60 ? m + ' min' : m < 1440 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${Math.floor(m / 1440)} d ${Math.floor(m % 1440 / 60)} h`; }
 
 const store = {get: k => { try { return localStorage[k]; } catch { return null; } }, set: (k, v) => { try { localStorage[k] = v; } catch {} }};
-let hours = +store.get('hours') || 24, current = +store.get('server') || 0, timer, visit = 0;
-const tables = new Set();  // charts switched to table view
+let hours = +store.get('hours') || 24, current = +store.get('server') || 0, metric = store.get('metric') || 'users', asTable = false, timer, visit = 0;
+const RANGES = [[24, '24 h'], [168, '7 d'], [720, '30 d'], [2160, '90 d'], [8760, '1 y']];
+const root = document.documentElement;
 
 const STATE = {up: 'Online', down: 'Offline', maintenance: 'Maintenance mode', auth: 'Token rejected'};
 
 /* ---------- charts ---------- */
-function chart(title, s, defs, fmt, opt = {}) {
-  let W = 560;
-  const H = 190, L = 62, R = 10, T = 10, B = 24, n = s.t.length;
-  const vals = defs.flatMap(d => s[d.k]).filter(v => !none(v));
-  const box = h('section', {class: 'panel chart'});
-  const toggle = h('button', {class: 'link', onclick: () => { tables.has(title) ? tables.delete(title) : tables.add(title); draw(); }});
-  const body = h('div');
-  box.append(h('div', {class: 'row between'}, h('h3', null, title), h('div', {class: 'row'},
-    defs.length > 1 && h('div', {class: 'legend'}, defs.map((d, i) => h('span', {c: `var(--s${i + 1})`}, d.n))), vals.length > 0 && toggle)), body);
+const LINES = ['#ffffff', '#9cc3ff'];
+const METRICS = [
+  {id: 'users', name: 'Active users', lines: [['active1h', 'Last hour'], ['active24h', 'Last 24 hours']], fmt: v => none(v) ? '–' : String(+v.toFixed(1)), int: true, now: L => count(L.active5), sub: () => 'in the last 5 minutes'},
+  {id: 'cpu', name: 'CPU load', lines: [['load1', '1 minute'], ['load15', '15 minutes']], fmt: dec, now: L => dec(L.load1), sub: (L, I) => I.cores && `on ${I.cores} cores`},
+  {id: 'memory', name: 'Memory', lines: [['mem_pct', 'Memory'], ['swap_pct', 'Swap']], fmt: pct, max: 100, now: L => pct(L.mem_pct), sub: (L, I) => I.mem_total && `of ${ram(I.mem_total)}`},
+  {id: 'latency', name: 'Response time', lines: [['latency', 'Response time']], fmt: ms, now: L => ms(L.latency), sub: () => 'to answer the last poll'},
+  {id: 'disk', name: 'Free disk space', lines: [['free_bytes', 'Free']], fmt: v => size(v), fit: true, size: true, now: L => size(L.free_bytes), sub: (L, I, H) => H.days_left ? `full in about ${Math.round(H.days_left)} days` : none(L.free_bytes) ? null : 'not shrinking'},
+  {id: 'files', name: 'Files', lines: [['files', 'Files']], fmt: count, fit: true, now: L => count(L.files), sub: L => none(L.users) ? null : `in ${count(L.users)} accounts`},
+  {id: 'database', name: 'Database', lines: [['db_bytes', 'Size']], fmt: v => size(v), fit: true, size: true, now: L => size(L.db_bytes), sub: (L, I) => [I.db_type, I.db_version].filter(Boolean).join(' ').slice(0, 24)},
+  {id: 'shares', name: 'Shares', lines: [['shares', 'All'], ['link_shares', 'Public links']], fmt: count, int: true, now: L => count(L.shares), sub: L => none(L.link_shares) ? null : `${count(L.link_shares)} public links`},
+];
+
+// SVG path that breaks where there is no data
+function trace(vals, X, Y) {
+  let p = '', pen = false;
+  vals.forEach((v, i) => {
+    if (none(v)) { pen = false; return; }
+    p += `${pen ? 'L' : 'M'}${X(i).toFixed(1)} ${Y(v).toFixed(1)}${!pen && none(vals[i + 1]) ? 'h.01' : ''}`; pen = true;
+  });
+  return p;
+}
+function spark(vals) {
+  const ok = vals.filter(v => !none(v)), lo = Math.min(...ok), hi = Math.max(...ok);
+  const svg = h('svg', {viewBox: '0 0 200 26', preserveAspectRatio: 'none', 'aria-hidden': 'true'});
+  if (ok.length > 1) svg.append(h('path', {d: trace(vals, i => 200 * i / (vals.length - 1), v => hi === lo ? 13 : 24 - 22 * (v - lo) / (hi - lo)), fill: 'none', stroke: 'var(--s1)', 'stroke-width': 1.75, 'stroke-linejoin': 'round', 'vector-effect': 'non-scaling-stroke'}));
+  return svg;
+}
+function plot(m, s) {
+  const box = h('div', {class: 'plot'}), n = s.t.length, vals = m.lines.flatMap(([k]) => s[k]).filter(v => !none(v));
   const label = t => new Date(t * 1000).toLocaleString([], hours <= 48 ? {hour: '2-digit', minute: '2-digit'} : {month: 'short', day: 'numeric'});
+  if (!vals.length) { box.append(h('p', {style: 'padding:60px 0'}, 'No data in this period yet.')); return box; }
+  if (asTable) {
+    const rows = s.t.map((t, i) => [t, i]).filter(([, i]) => m.lines.some(([k]) => !none(s[k][i]))).reverse();
+    box.append(h('div', {class: 'scroll', tabindex: 0}, h('table', null, h('tr', null, h('th', null, 'Time'), m.lines.map(([, name]) => h('th', null, name))),
+      rows.map(([t, i]) => h('tr', null, h('td', null, when(t)), m.lines.map(([k]) => h('td', null, m.fmt(s[k][i]))))))));
+    return box;
+  }
+  let W = 0;
   function draw() {
-    toggle.textContent = tables.has(title) ? 'Chart' : 'Table';
-    if (!vals.length) return body.replaceChildren(h('p', {class: 'muted', style: 'margin:12px 0'}, 'No data in this period.'));
-    if (tables.has(title)) {
-      const rows = s.t.map((t, i) => [t, i]).filter(([, i]) => defs.some(d => !none(s[d.k][i]))).reverse();
-      return body.replaceChildren(h('div', {class: 'scroll', tabindex: 0}, h('table', null, h('tr', null, h('th', null, 'Time'), defs.map(d => h('th', null, d.n))),
-        rows.map(([t, i]) => h('tr', null, h('td', null, when(t)), defs.map(d => h('td', null, fmt(s[d.k][i]))))))));
-    }
-    W = Math.max(240, body.clientWidth || W);
-    let hi = Math.max(...vals), lo = opt.fit ? Math.min(...vals) : 0;
-    if (opt.max) hi = opt.max; else if (hi === lo) { hi += 1; lo = Math.max(0, lo - 1); } else { const p = (hi - lo) * .1; hi += p; if (opt.fit) lo = Math.max(0, lo - p); }
-    if (opt.int) hi = Math.max(4, 2 * Math.ceil(hi / 2));
+    W = Math.max(260, box.clientWidth);
+    const H = W < 600 ? 200 : 270, L = 66, R = 4, T = 10, B = 26;
+    let hi = Math.max(...vals), lo = m.fit ? Math.min(...vals) : 0;
+    if (m.max) hi = m.max; else if (hi === lo) { hi += 1; lo = Math.max(0, lo - 1); } else { const p = (hi - lo) * .1; hi += p; if (m.fit) lo = Math.max(0, lo - p); }
+    if (m.int) hi = Math.max(4, 4 * Math.ceil(hi / 4));
     const X = i => L + (W - L - R) * i / Math.max(1, n - 1), Y = v => T + (H - T - B) * (1 - (v - lo) / (hi - lo));
-    const svg = h('svg', {viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': `${title}, latest ${fmt([...s[defs[0].k]].reverse().find(v => !none(v)))}`});
-    const ticks = [lo, (lo + hi) / 2, hi];
-    let names = ticks.map(v => fmt(v));
-    // more decimals until the axis labels differ
-    for (let dg = 2; opt.size && dg < 6 && new Set(names).size < 3; dg++) names = ticks.map(v => size(v, 1000, dg));
-    ticks.forEach((v, i) => svg.append(h('line', {x1: L, x2: W - R, y1: Y(v), y2: Y(v), stroke: 'var(--grid)'}), h('text', {x: L - 8, y: Y(v) + 4, 'text-anchor': 'end'}, names[i])));
-    for (const [f, a] of [[0, 'start'], [.5, 'middle'], [1, 'end']]) svg.append(h('text', {x: L + (W - L - R) * f, y: H - 5, 'text-anchor': a}, label(s.t[Math.round((n - 1) * f)])));
-    defs.forEach((d, j) => {
-      let p = '', pen = false;
-      s[d.k].forEach((v, i) => {
-        if (none(v)) { pen = false; return; }
-        const alone = !pen && none(s[d.k][i + 1]);
-        p += `${pen ? 'L' : 'M'}${X(i).toFixed(1)} ${Y(v).toFixed(1)}${alone ? 'h.01' : ''}`; pen = true;
-      });
-      svg.append(h('path', {d: p, fill: 'none', stroke: `var(--s${j + 1})`, 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round'}));
-    });
-    const cross = h('line', {y1: T, y2: H - B, stroke: 'var(--muted)', visibility: 'hidden'}), dots = defs.map((d, j) => h('circle', {r: 4, fill: `var(--s${j + 1})`, stroke: 'var(--surface)', 'stroke-width': 2, visibility: 'hidden'}));
+    const ticks = [0, .25, .5, .75, 1].map(f => lo + (hi - lo) * f);
+    let names = ticks.map(m.fmt);
+    for (let dg = 2; m.size && dg < 6 && new Set(names).size < 5; dg++) names = ticks.map(v => size(v, 1000, dg)); // more decimals until labels differ
+    const svg = h('svg', {viewBox: `0 0 ${W} ${H}`, height: H, role: 'img', 'aria-label': `${m.name}, latest ${m.fmt([...s[m.lines[0][0]]].reverse().find(v => !none(v)))}`});
+    ticks.forEach((v, i) => svg.append(h('line', {x1: L, x2: W - R, y1: Y(v), y2: Y(v), stroke: '#fff', 'stroke-opacity': i ? .16 : .45}), h('text', {x: L - 10, y: Y(v) + 4, 'text-anchor': 'end'}, names[i])));
+    const marks = W < 600 ? [0, .5, 1] : [0, .25, .5, .75, 1];
+    marks.forEach(f => svg.append(h('text', {x: L + (W - L - R) * f, y: H - 5, 'text-anchor': f === 0 ? 'start' : f === 1 ? 'end' : 'middle'}, label(s.t[Math.round((n - 1) * f)]))));
+    [...m.lines].reverse().forEach(([k], r) => svg.append(h('path', {d: trace(s[k], X, Y), fill: 'none', stroke: LINES[m.lines.length - 1 - r], 'stroke-width': 2.25, 'stroke-linejoin': 'round', 'stroke-linecap': 'round'})));
+    const cross = h('line', {y1: T, y2: H - B, stroke: '#fff', visibility: 'hidden'});
+    const dots = m.lines.map((_, j) => h('circle', {r: 4.5, fill: LINES[j], stroke: 'var(--frame)', 'stroke-width': 2, visibility: 'hidden'}));
     const tip = h('div', {class: 'tip', hidden: true});
     svg.append(cross, ...dots);
     svg.addEventListener('pointermove', e => {
-      const r = svg.getBoundingClientRect(), i = Math.max(0, Math.min(n - 1, Math.round(((e.clientX - r.left) / r.width * W - L) / (W - L - R) * (n - 1))));
-      cross.setAttribute('x1', X(i)); cross.setAttribute('x2', X(i)); cross.setAttribute('visibility', 'visible');
-      dots.forEach((c, j) => { const v = s[defs[j].k][i]; c.setAttribute('visibility', none(v) ? 'hidden' : 'visible'); if (!none(v)) { c.setAttribute('cx', X(i)); c.setAttribute('cy', Y(v)); } });
-      tip.replaceChildren(h('div', null, when(s.t[i])), ...defs.map(d => h('div', null, (defs.length > 1 ? d.n + ': ' : '') + (none(s[d.k][i]) ? 'no data' : fmt(s[d.k][i])))));
+      const x0 = e.clientX - svg.getBoundingClientRect().left, i = Math.max(0, Math.min(n - 1, Math.round((x0 - L) / (W - L - R) * (n - 1)))), x = X(i);
+      cross.setAttribute('x1', x); cross.setAttribute('x2', x); cross.setAttribute('visibility', 'visible');
+      dots.forEach((c, j) => { const v = s[m.lines[j][0]][i]; c.setAttribute('visibility', none(v) ? 'hidden' : 'visible'); if (!none(v)) { c.setAttribute('cx', x); c.setAttribute('cy', Y(v)); } });
+      tip.replaceChildren(h('div', null, when(s.t[i])), ...m.lines.map(([k, name]) => h('div', null, (m.lines.length > 1 ? name + ': ' : ''), h('strong', null, none(s[k][i]) ? 'no data' : m.fmt(s[k][i])))));
       tip.hidden = false;
-      const x = X(i) / W * r.width; tip.style.left = (x > r.width / 2 ? x - tip.offsetWidth + 6 : x + 30) + 'px';
+      tip.style.left = (x > W / 2 ? x - tip.offsetWidth - 12 : x + 12) + 'px';
     });
     svg.addEventListener('pointerleave', () => { tip.hidden = true; for (const x of [cross, ...dots]) x.setAttribute('visibility', 'hidden'); });
-    body.replaceChildren(svg, tip);
+    box.replaceChildren(svg, tip);
   }
-  draw();
-  new ResizeObserver(() => { if (body.clientWidth && Math.abs(body.clientWidth - W) > 1 && !tables.has(title)) draw(); }).observe(body);
+  new ResizeObserver(() => { if (box.clientWidth && Math.abs(box.clientWidth - W) > 1) draw(); }).observe(box);
   return box;
 }
 
 /* ---------- pages ---------- */
-function setAlertCount(list) { const n = list.filter(a => a.severity !== 'info').length, el = $('#alert-count'); el.hidden = !n; el.textContent = n; el.setAttribute('aria-label', `${n} open`); }
-const kv = (title, rows) => h('section', {class: 'panel'}, h('h3', null, title), h('table', {class: 'kv'}, rows.filter(r => r[1] != null).map(([k, v]) => h('tr', null, h('th', {scope: 'row'}, k), h('td', null, v)))));
+const kv = (title, rows) => h('section', null, h('h3', null, title), h('table', {class: 'kv'}, rows.filter(r => r[1] != null).map(([k, v]) => h('tr', null, h('th', {scope: 'row'}, k), h('td', null, v)))));
 const sev = s => h('span', {class: 'sev'}, h('i', {class: 'dot ' + s}), s[0].toUpperCase() + s.slice(1));
+const ranges = (list, pick) => h('div', {class: 'seg', role: 'group', 'aria-label': 'Time range'}, list.map(([v, t]) => h('button', {'aria-pressed': String(v === hours), onclick: () => { hours = v; store.set('hours', v); pick(); }}, t)));
+
+// rail: server picker, alert count and the status colour
+function frame(st) {
+  const s = st.servers.find(x => x.id === current) || st.servers[0];
+  current = s ? s.id : 0;
+  root.dataset.state = s?.state || '';
+  const n = st.alerts.filter(a => a.severity !== 'info').length, el = $('#alert-count');
+  el.hidden = !n; el.textContent = n; el.setAttribute('aria-label', `${n} open`);
+  $('#servers').hidden = st.servers.length < 2;
+  if (st.servers.length > 1) $('#servers').replaceChildren(h('select', {'aria-label': 'Server', onchange: e => { current = +e.target.value; store.set('server', current); go(); }},
+    st.servers.map(x => h('option', {value: x.id, selected: x.id === current}, x.name + (x.state && x.state !== 'up' ? ` (${STATE[x.state].toLowerCase()})` : '')))));
+  return s;
+}
 
 async function overview(id) {
   const st = await api('/status');
   if (id !== visit) return;
-  setAlertCount(st.alerts);
-  if (!st.servers.length) return main.replaceChildren(h('h1', null, 'Connect your Nextcloud'), h('p', {class: 'muted', style: 'margin-top:6px'}, 'Statistics start collecting as soon as the first server is added.'), serverForm());
-  const s = st.servers.find(x => x.id === current) || st.servers[0];
-  current = s.id;
-  const hist = await api(`/servers/${s.id}/history?hours=${hours}`);
+  const s = frame(st);
+  if (!s) return main.replaceChildren(h('div', {class: 'page'}, h('h1', null, 'Connect your Nextcloud'), h('p', {class: 'muted', style: 'margin-top:8px'}, 'Statistics start collecting as soon as the first server is added.'), serverForm()));
+  const [hist, recent] = await Promise.all([api(`/servers/${s.id}/history?hours=${hours}`), s.logs ? api(`/servers/${s.id}/logs?hours=24`) : null]);
   if (id !== visit) return;
-  const d = hist.series, L = s.latest, I = s.info, U = s.updates, live = s.state === 'up';
-  const pick = (k, v) => { store.set(k, v); go(); };
-  const ver = I.version ? 'Nextcloud ' + I.version : '';
-  const open = st.alerts.filter(a => a.server_id === s.id);
-  const statusText = !s.state ? 'Waiting for the first poll' : live ? [STATE.up, ms(L.latency), ver].filter(Boolean).join(', ') : `${STATE[s.state]}. ${s.error || ''}`;
+  const d = hist.series, L = s.latest, I = s.info, U = s.updates, open = st.alerts.filter(a => a.server_id === s.id);
+  const m = METRICS.find(x => x.id === metric) || METRICS[0];
+  const lasting = s.since ? ` for ${lasted(Date.now() / 1000 - s.since)}` : '';
+  const line = !s.state ? 'Waiting for the first poll' : s.state === 'up' ? `Online${lasting}. Nextcloud ${I.version}` : `${STATE[s.state]}${lasting}. ${s.state === 'maintenance' ? '' : s.error || ''}`;
   const per = Math.ceil(d.t.length / 80), bars = [];  // each bar shows the worst state in its slice
   for (let i = 0; i < d.t.length; i += per) { const c = ['down', 'auth', 'maintenance', 'up'].find(k => d[k].slice(i, i + per).some(n => n > 0)); bars.push(h('i', {class: c || '', title: `${when(d.t[i])}: ${c ? STATE[c] : 'No data'}`})); }
-  const fact = (k, v, sub) => h('div', null, h('span', {class: 'k'}, k), h('b', null, v), h('small', null, sub || '\u00a0'));
+  const redraw = () => { const y = scrollY; build(); scrollTo(0, y); };
+  const hero = m => h('header', {class: 'hero'},
+    h('div', {class: 'row between top'}, h('div', null, h('h1', null, s.name), h('div', {class: 'sub'}, line)),
+      h('div', {class: 'row'}, ranges(RANGES, go), h('button', {class: 'ghost', onclick: act(async () => { await api(`/servers/${s.id}/poll`, 'POST'); go(); })}, 'Poll now'))),
+    h('div', {class: 'row between', style: 'margin-top:26px'}, h('h2', {style: 'margin:0'}, m.name), h('div', {class: 'row'},
+      m.lines.length > 1 && h('div', {class: 'legend'}, m.lines.map(([, name], i) => h('span', {c: LINES[i]}, name))),
+      h('button', {class: 'link', onclick: () => { asTable = !asTable; redraw(); $('.hero .link').focus(); }}, asTable ? 'Show chart' : 'Show table'))),
+    plot(m, d),
+    h('div', {class: 'strip', role: 'img', 'aria-label': `Uptime ${uptime(hist.uptime)}`}, bars),
+    h('div', {class: 'under'}, h('span', null, `${uptime(hist.uptime)} uptime since ${when(d.t[0])}`), h('a', {href: `/api/servers/${s.id}/export.csv?hours=${hours}`, style: 'color:#fff'}, 'Download CSV')));
   const C = I.shares || {}, S = I.storage || {}, os = I.os, yes = v => none(v) ? 'Unknown' : v ? 'Yes' : 'No';
-  const cache = v => !v || v === 'none' ? 'None' : v.split('\\').pop();
+  const cache = v => !v || v === 'none' ? 'None' : v.split('\\').pop(), opt = v => none(v) ? null : count(v);
   const appList = U && Object.entries(U.apps);
-  const activeRows = [['last5minutes', '5 minutes'], ['last1hour', 'Hour'], ['last24hours', '24 hours'], ['last7days', '7 days'], ['last1month', 'Month'], ['last3months', '3 months'], ['last6months', '6 months'], ['lastyear', 'Year']];
-  main.replaceChildren(
-    h('div', {class: 'row between'},
-      h('div', {class: 'state'}, h('i', {class: 'dot ' + (s.state || '')}), h('div', null, h('h1', null, s.name), h('div', {class: live || !s.state ? 'muted' : 'danger'}, statusText))),
-      h('div', {class: 'row'},
-        st.servers.length > 1 && h('select', {'aria-label': 'Server', onchange: e => { current = +e.target.value; pick('server', current); }}, st.servers.map(x => h('option', {value: x.id, selected: x.id === s.id}, x.name + (x.state && x.state !== 'up' ? ` (${STATE[x.state].toLowerCase()})` : '')))),
-        h('div', {class: 'seg', role: 'group', 'aria-label': 'Time range'}, [[24, '24 h'], [168, '7 d'], [720, '30 d'], [2160, '90 d'], [8760, '1 y']].map(([v, t]) => h('button', {'aria-pressed': String(v === hours), onclick: () => { hours = v; pick('hours', v); }}, t))),
-        h('button', {onclick: act(async () => { await api(`/servers/${s.id}/poll`, 'POST'); go(); })}, 'Poll now'))),
-    open.length > 0 && h('section', {class: 'panel', style: 'margin-top:18px'}, h('table', null, open.map(a => h('tr', null, h('td', {style: 'width:1%'}, sev(a.severity)), h('td', null, a.message), h('td', {class: 'muted', style: 'text-align:right'}, ago(a.opened)))))),
-    h('div', {class: 'facts'},
-      fact('Free disk space', size(L.free_bytes), hist.days_left ? `Full in about ${Math.round(hist.days_left)} days at this rate` : null),
-      fact('Memory used', pct(L.mem_pct), I.mem_total && 'of ' + ram(I.mem_total)),
-      fact('CPU load', dec(L.load1), I.cores && `on ${I.cores} cores`),
-      fact('Active users', count(L.active5), `${count(L.active24h)} in 24 hours`),
-      fact('Files', count(L.files), `${count(L.users)} accounts`),
-      fact('Database', size(L.db_bytes), [I.db_type, I.db_version].filter(Boolean).join(' ').slice(0, 28))),
-    h('section', {class: 'panel', style: 'margin-bottom:16px'}, h('div', {class: 'row between'}, h('h3', null, 'Availability'), h('span', null, uptime(hist.uptime) + ' uptime')), h('div', {class: 'strip', role: 'img', 'aria-label': `Uptime ${uptime(hist.uptime)}`}, bars), h('div', {class: 'row between muted', style: 'font-size:13px'}, h('span', null, when(d.t[0])), h('span', null, 'Now'))),
-    h('div', {class: 'charts'},
-      chart('Active users', d, [{k: 'active1h', n: 'Last hour'}, {k: 'active24h', n: 'Last 24 hours'}], v => none(v) ? '–' : String(+v.toFixed(1)), {int: true}),
-      chart('CPU load', d, [{k: 'load1', n: '1 min'}, {k: 'load15', n: '15 min'}], dec),
-      chart('Memory', d, [{k: 'mem_pct', n: 'Memory'}, {k: 'swap_pct', n: 'Swap'}], pct, {max: 100}),
-      chart('Response time', d, [{k: 'latency', n: 'Response'}], ms),
-      chart('Free disk space', d, [{k: 'free_bytes', n: 'Free'}], v => size(v), {fit: true, size: true}),
-      chart('Files', d, [{k: 'files', n: 'Files'}], count, {fit: true}),
-      chart('Database size', d, [{k: 'db_bytes', n: 'Size'}], v => size(v), {fit: true, size: true}),
-      chart('Shares', d, [{k: 'shares', n: 'All'}, {k: 'link_shares', n: 'Public links'}], count, {int: true})),
-    h('h2', null, 'Details'),
-    h('div', {class: 'details'},
-      kv('Updates', [['Nextcloud', U ? (U.core ? U.core + ' available' : 'Up to date') : 'Not checked yet'], ['Installed apps', U && count(U.installed)], ['App updates', U && (appList.length ? count(appList.length) : 'None')], ...(appList || []).map(([k, v]) => [k, v]), ['Checked', U && ago(s.updates_at)]]),
-      kv('Users active in the last', activeRows.map(([k, n]) => [n, none((I.active || {})[k]) ? null : count(I.active[k])])),
-      kv('Shares', [['All', count(C.num_shares)], ['With users', count(C.num_shares_user)], ['With groups', count(C.num_shares_groups)], ['Public links', count(C.num_shares_link)], ['Links without password', count(C.num_shares_link_no_password)], ['By email', none(C.num_shares_mail) ? null : count(C.num_shares_mail)], ['Talk rooms', none(C.num_shares_room) ? null : count(C.num_shares_room)], ['Federated, sent', count(C.num_fed_shares_sent)], ['Federated, received', count(C.num_fed_shares_received)]]),
-      kv('Storage', [['Accounts', count(S.num_users)], ['Disabled accounts', none(S.num_disabled_users) ? null : count(S.num_disabled_users)], ['Home storages', count(S.num_storages_home)], ['Local storages', count(S.num_storages_local)], ['Other storages', count(S.num_storages_other)], ['App data', S.size_appdata_storage ? size(S.size_appdata_storage) : null]]),
-      kv('PHP and web server', [['PHP', I.php], ['Web server', I.webserver], ['Memory limit', I.php_memory_limit ? ram(I.php_memory_limit) : null], ['Upload limit', I.php_upload_max ? ram(I.php_upload_max) : null], ['Max run time', I.php_max_execution ? I.php_max_execution + ' s' : null], ['FPM processes', I.fpm_total ? `${count(L.fpm_active)} active of ${count(I.fpm_total)}` : null], ['FPM limit reached', I.fpm_total ? count(I.fpm_max_reached) + ' times' : null], ['Debug mode', I.debug === 'yes' ? 'On' : 'Off']]),
-      kv('Caches', [['Local', cache(I.cache_local)], ['Distributed', cache(I.cache_distributed)], ['File locking', cache(I.cache_locking)], ['OPcache hit rate', none(L.opcache_hit) ? null : L.opcache_hit.toFixed(1) + '%'], ['OPcache memory', none(L.opcache_pct) ? null : pct(L.opcache_pct)], ['APCu memory', none(L.apcu_pct) ? null : pct(L.apcu_pct)]]),
-      os && os.state === 'ok' && kv('Operating system', [['System', os.name], ['Pending updates', count(os.updates?.total)], ['Security updates', none(os.updates?.security) ? 'Unknown' : count(os.updates.security)], ['Reboot needed', yes(os.rebootRequired)], ['Supported until', os.support?.ends], ['Failed services', none(os.failedUnits) ? 'Unknown' : count(os.failedUnits)]])),
-    h('p', {class: 'muted', style: 'margin-top:20px'}, `Last poll ${when(s.last_poll)}. `, h('a', {href: `/api/servers/${s.id}/export.csv?hours=${hours}`}, 'Download this range as CSV')));
+  const active = [['last5minutes', '5 minutes'], ['last1hour', 'Hour'], ['last24hours', '24 hours'], ['last7days', '7 days'], ['last1month', 'Month'], ['last3months', '3 months'], ['last6months', '6 months'], ['lastyear', 'Year']];
+  function build() {
+    const m = METRICS.find(x => x.id === metric) || METRICS[0];
+    main.replaceChildren(hero(m),
+      h('div', {class: 'metrics', role: 'group', 'aria-label': 'Choose what the chart shows'}, METRICS.map(x => h('button', {'aria-pressed': String(x === m), 'data-m': x.id, onclick: () => { metric = x.id; store.set('metric', x.id); redraw(); $(`[data-m=${x.id}]`).focus({preventScroll: true}); }},
+        h('span', {class: 'name'}, x.name), h('b', null, x.now(L)), h('span', null, x.sub(L, I, hist) || '\u00a0'), spark(d[x.lines[0][0]])))),
+      h('div', {class: 'split'},
+        h('section', null, h('h2', null, 'Needs attention'), open.length ? h('ul', {class: 'list'}, open.map(a => h('li', null, sev(a.severity), h('span', null, a.message), h('time', null, ago(a.opened))))) : h('p', {class: 'muted'}, 'Nothing right now.')),
+        h('section', null, h('div', {class: 'row between'}, h('h2', null, 'Recent activity'), recent && h('a', {href: '#/logs', style: 'margin-top:26px'}, 'All logs')),
+          recent ? recent.entries.length ? h('ul', {class: 'list'}, recent.entries.slice(0, 6).map(e => h('li', null, h('strong', {class: e.action.startsWith('Failed') ? 'danger' : null}, e.action), h('span', {class: 'ell'}, [e.user, e.target].filter(Boolean).join(': ') || e.ip || ''), h('time', null, ago(e.ts))))) : h('p', {class: 'muted'}, 'No entries in the last 24 hours.')
+            : h('p', {class: 'muted'}, 'See who signs in and which files are opened. ', h('a', {href: '#/logs'}, 'Connect the Nextcloud logs')))),
+      ...(I.version ? [h('h2', null, 'Server details'),
+      h('div', {class: 'specs'},
+        kv('Updates', [['Nextcloud', U ? (U.core ? U.core + ' available' : 'Up to date') : 'Not checked yet'], ['Installed apps', U && count(U.installed)], ['App updates', U && (appList.length ? count(appList.length) : 'None')], ...(appList || []), ['Checked', U && ago(s.updates_at)]]),
+        kv('Users active in the last', active.map(([k, n]) => [n, opt((I.active || {})[k])])),
+        kv('Sharing', [['All shares', count(C.num_shares)], ['With users', count(C.num_shares_user)], ['With groups', count(C.num_shares_groups)], ['Public links', count(C.num_shares_link)], ['Links without password', count(C.num_shares_link_no_password)], ['By email', opt(C.num_shares_mail)], ['Talk rooms', opt(C.num_shares_room)], ['Federated, sent', count(C.num_fed_shares_sent)], ['Federated, received', count(C.num_fed_shares_received)]]),
+        kv('Storage', [['Accounts', count(S.num_users)], ['Disabled accounts', opt(S.num_disabled_users)], ['Home storages', count(S.num_storages_home)], ['Local storages', count(S.num_storages_local)], ['Other storages', count(S.num_storages_other)], ['App data', S.size_appdata_storage ? size(S.size_appdata_storage) : null]]),
+        kv('PHP and web server', [['PHP', I.php], ['Web server', I.webserver], ['Memory limit', I.php_memory_limit ? ram(I.php_memory_limit) : null], ['Upload limit', I.php_upload_max ? ram(I.php_upload_max) : null], ['Max run time', I.php_max_execution ? I.php_max_execution + ' s' : null], ['FPM processes', I.fpm_total ? `${count(L.fpm_active)} active of ${count(I.fpm_total)}` : null], ['FPM limit reached', I.fpm_total ? count(I.fpm_max_reached) + ' times' : null], ['Debug mode', I.debug === 'yes' ? 'On' : 'Off']]),
+        kv('Caches', [['Local', cache(I.cache_local)], ['Distributed', cache(I.cache_distributed)], ['File locking', cache(I.cache_locking)], ['OPcache hit rate', none(L.opcache_hit) ? null : L.opcache_hit.toFixed(1) + '%'], ['OPcache memory', none(L.opcache_pct) ? null : pct(L.opcache_pct)], ['APCu memory', none(L.apcu_pct) ? null : pct(L.apcu_pct)]]),
+        os && os.state === 'ok' && kv('Operating system', [['System', os.name], ['Pending updates', count(os.updates?.total)], ['Security updates', none(os.updates?.security) ? 'Unknown' : count(os.updates.security)], ['Reboot needed', yes(os.rebootRequired)], ['Supported until', os.support?.ends], ['Failed services', none(os.failedUnits) ? 'Unknown' : count(os.failedUnits)]])),
+      ] : []), h('p', {class: 'muted'}, `Last poll ${when(s.last_poll)}.`));
+  }
+  build();
+}
+
+/* ---------- logs ---------- */
+const KIND = {'': 'Everything', signin: 'Sign-ins', file: 'Files', share: 'Sharing', admin: 'Admin', system: 'Nextcloud log', web: 'Web requests'};
+const filter = {kind: '', q: '', failed: false};
+const sh = v => `'${v.replaceAll("'", "'\\''")}'`;
+
+async function connectLogs(s) {
+  const {key} = await api(`/servers/${s.id}/log-key`, 'POST');
+  const url = h('input', {value: location.origin, 'aria-label': 'Address of NextMonitoring'}), web = h('input', {placeholder: '/var/log/apache2/access.log', 'aria-label': 'Web server access log'}), pre = h('pre', {tabindex: 0});
+  const show = () => pre.textContent = `curl -fsSL https://raw.githubusercontent.com/AndyXheli/NextMonitoring/main/agent/install.sh | sudo sh -s -- \\\n  --url ${sh(url.value.trim())} \\\n  --key ${sh(key)} \\\n  --enable-audit` + (web.value.trim() ? ` \\\n  --web-log ${sh(web.value.trim())}` : '');
+  url.oninput = web.oninput = show; show();
+  return h('div', {class: 'panel', style: 'margin-top:20px'}, h('div', {class: 'form'},
+    h('label', null, 'NextMonitoring address', url, h('small', null, 'As seen from the Nextcloud server.')),
+    h('label', null, 'Web server access log (optional)', web, h('small', null, 'Adds every web request. Busy sites produce a lot of these.'))),
+    h('h3', {style: 'margin-top:22px'}, 'Run this on the Nextcloud server'), pre,
+    h('div', {class: 'row'}, h('button', {class: 'primary', onclick: act(async () => { try { await navigator.clipboard.writeText(pre.textContent); toast('Command copied'); } catch { getSelection().selectAllChildren(pre); toast('Selected. Press Ctrl+C or Cmd+C to copy'); } })}, 'Copy command'), h('button', {onclick: go}, 'I ran it')),
+    h('p', {class: 'muted', style: 'margin:14px 0 0'}, 'The key is shown only this once. The command installs a small read-only service and turns on Nextcloud’s audit log. If Nextcloud is not in /var/www/nextcloud, add --nextcloud and its folder.'));
+}
+
+async function logsPage(id) {
+  const st = await api('/status');
+  if (id !== visit) return;
+  const s = frame(st), wrap = h('div', {class: 'page'});
+  const title = h('h1', null, 'Logs');
+  if (!s) { main.replaceChildren(h('div', {class: 'page'}, title, h('p', null, h('a', {href: '#/'}, 'Add a server first')))); return; }
+  const setup = async box => box.replaceChildren(await connectLogs(s));
+  if (!s.logs || !s.agent_seen) {
+    const box = h('div');
+    main.replaceChildren(h('div', {class: 'page'}, title, h('p', {style: 'margin-top:10px'}, 'See sign-ins, failed sign-ins, opened and changed files, sharing, and errors. Nextcloud keeps these in log files that its monitoring API does not offer, so a small service on the Nextcloud server sends them here.'),
+      s.logs && h('p', {class: 'muted'}, `Waiting for the first contact from ${s.name}. If the command is lost, create a new one; the old key then stops working.`),
+      h('button', {class: s.logs ? null : 'primary', onclick: act(() => setup(box))}, s.logs ? 'Create a new command' : 'Connect logs'), box));
+    return;
+  }
+  const qs = () => `hours=${hours}&kind=${filter.kind}&q=${encodeURIComponent(filter.q)}&failed=${filter.failed ? 1 : 0}`;
+  const list = h('div'), top = h('div'), bars = h('div'), more = h('button', {style: 'margin-top:18px'}, 'Load older entries'), csv = h('a', {class: 'button'}, 'Download CSV');
+  let last, day, seq = 0;
+  const entry = e => {
+    const bad = e.action.startsWith('Failed') || (e.kind === 'system' && e.level >= 3) || (e.kind === 'web' && e.level >= 3), rows = [['User', e.user], ['Address', e.ip], ['Request', e.detail], ['Client', e.agent], ['Target', e.target]].filter(r => r[1]);
+    return h('details', {class: 'log'}, h('summary', null, h('time', null, new Date(e.ts * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false})), h('span', {class: 'act ell' + (bad ? ' bad' : '')}, e.action), h('span', {class: 'who ell'}, e.user || ''), h('span', {class: 'what ell'}, e.target || h('span', {class: 'narrow'}, e.user || '')), h('span', {class: 'ip'}, e.ip || '')),
+      h('dl', null, rows.map(([k, v]) => [h('dt', null, k), h('dd', null, v)])));
+  };
+  const add = entries => { for (const e of entries) {
+    const dd = new Date(e.ts * 1000).toLocaleDateString([], {weekday: 'long', month: 'long', day: 'numeric'});
+    if (dd !== day) list.append(h('div', {class: 'day', role: 'heading', 'aria-level': 2}, day = dd));
+    list.append(entry(e)); last = e;
+  } };
+  const people = (name, items, empty) => h('section', null, h('h3', null, name), items.length ? h('table', {class: 'kv'}, items.map(i => h('tr', null, h('th', null, h('button', {class: 'link', style: 'padding-left:0', onclick: () => { search.value = filter.q = i.name; load(); }}, i.name)), h('td', null, count(i.n))))) : h('p', {class: 'muted', style: 'margin-top:6px'}, empty));
+  async function load() {
+    const mine = ++seq, r = await api(`/servers/${s.id}/logs?${qs()}`);
+    if (id !== visit || mine !== seq) return;
+    const o = r.overview, H = r.histogram, max = Math.max(1, ...H.counts), total = H.counts.reduce((a, b) => a + b, 0);
+    const num = (n, t, bad) => h('div', {class: bad && n ? 'bad' : null}, h('b', null, count(n)), t);
+    top.replaceChildren(h('div', {class: 'totals'}, num(o.signins, 'sign-ins'), num(o.failed, 'failed sign-ins', true), num(o.kinds.file || 0, 'file events'), num(o.kinds.share || 0, 'sharing events'), num(o.errors, 'Nextcloud errors', true)),
+      h('div', {class: 'split', style: 'margin-top:26px'}, people('Most file activity', o.users, 'No file events in this period.'), people('Failed sign-ins by address', o.failed_ips, 'None in this period.')));
+    bars.replaceChildren(h('div', {class: 'bars', role: 'img', 'aria-label': `${count(total)} matching entries over time`}, H.counts.map((n, i) => h('i', {style: `height:${n ? Math.max(3, 100 * n / max) : 0}%`, title: `${when(H.start + i * H.step)}: ${count(n)}`}))),
+      h('div', {class: 'row between muted', style: 'font-size:14px'}, h('span', null, when(H.start)), h('span', null, `${count(total)} matching entries`), h('span', null, 'Now')));
+    list.replaceChildren(); day = last = null;
+    if (r.entries.length) add(r.entries); else list.append(h('p', {class: 'muted', style: 'margin-top:20px'}, 'No entries match. Try a longer time range or another filter.'));
+    more.hidden = !r.more; csv.href = `/api/servers/${s.id}/logs.csv?${qs()}`;
+    segs.querySelectorAll('button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.k === filter.kind)));
+  }
+  more.onclick = act(async () => { const r = await api(`/servers/${s.id}/logs?${qs()}&before=${last.ts}:${last.id}`); add(r.entries); more.hidden = !r.more; });
+  let wait; const search = h('input', {type: 'search', value: filter.q, placeholder: 'Search user, address, file or message', 'aria-label': 'Search logs', oninput: () => { clearTimeout(wait); wait = setTimeout(() => { filter.q = search.value; load().catch(x => toast(x.message)); }, 300); }});
+  const segs = h('div', {class: 'seg', role: 'group', 'aria-label': 'Type'}, Object.entries(KIND).map(([k, t]) => h('button', {'data-k': k, onclick: act(() => { filter.kind = k; return load(); })}, t)));
+  const failed = h('label', null, h('input', {type: 'checkbox', checked: filter.failed, onchange: e => { filter.failed = e.target.checked; load().catch(x => toast(x.message)); }}), 'Only failed sign-ins');
+  const quiet = Date.now() / 1000 - s.agent_seen > 1200, gone = Object.entries(s.agent_files).filter(([, ok]) => !ok).map(([p]) => p);
+  wrap.append(...[h('div', {class: 'row between'}, title, h('div', {class: 'row'}, ranges(RANGES.slice(0, 3), () => logsPage(id)), csv)),
+    quiet && h('p', {class: 'danger', style: 'margin-top:10px'}, `Nothing heard from the log forwarder since ${when(s.agent_seen)}. On the Nextcloud server, check: systemctl status nextmonitoring-agent`),
+    gone.length > 0 && h('p', {class: 'danger', style: 'margin-top:10px'}, `Not found yet: ${gone.join(' and ')}. Nextcloud creates a log file with its first entry.`),
+    top, h('div', {class: 'filters row'}, segs, search, failed), bars, list, more].filter(Boolean));
+  await load();
+  if (id === visit) main.replaceChildren(wrap);
 }
 
 function serverForm(s, done) {
@@ -192,27 +286,28 @@ function serverForm(s, done) {
 }
 
 async function alertsPage(id) {
-  const {alerts, undelivered} = await api('/alerts');
+  const [{alerts, undelivered}, st] = await Promise.all([api('/alerts'), api('/status')]);
   if (id !== visit) return;
-  setAlertCount(alerts.filter(a => !a.closed));
+  frame(st);
+  
   const table = list => h('div', {class: 'panel scroll'}, h('table', null, h('tr', null, ['Severity', 'Server', 'What happened', 'Started', 'Lasted'].map(t => h('th', null, t))),
     list.map(a => h('tr', null, h('td', null, sev(a.severity)), h('td', null, a.server), h('td', null, a.message), h('td', null, when(a.opened)), h('td', null, lasted((a.closed || Date.now() / 1000) - a.opened))))));
   const open = alerts.filter(a => !a.closed), past = alerts.filter(a => a.closed);
-  main.replaceChildren(h('h1', null, 'Alerts'),
+  main.replaceChildren(h('div', {class: 'page'}, h('h1', null, 'Alerts'),
     undelivered.length > 0 && [h('h2', null, 'Notifications not delivered'), h('div', {class: 'panel scroll'}, h('table', null, undelivered.map(u => h('tr', null, h('td', null, u.channel), h('td', null, u.subject), h('td', null, u.error), h('td', null, u.tries >= 6 ? 'Gave up' : 'Will retry')))))],
     h('h2', null, 'Open'), open.length ? table(open) : h('p', {class: 'muted'}, 'Nothing needs attention.'),
-    h('h2', null, 'Resolved'), past.length ? table(past) : h('p', {class: 'muted'}, 'No past alerts.'));
+    h('h2', null, 'Resolved'), past.length ? table(past) : h('p', {class: 'muted'}, 'No past alerts.')));
 }
 
 async function reportsPage(id) {
   const [list, st] = await Promise.all([api('/reports'), api('/status')]);
   if (id !== visit) return;
-  setAlertCount(st.alerts);
+  frame(st);
   const iso = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   const from = h('input', {type: 'date', value: iso(new Date(Date.now() - 6 * 864e5))}), to = h('input', {type: 'date', value: iso(new Date())});
   const srv = h('select', null, h('option', {value: ''}, 'All servers'), st.servers.map(s => h('option', {value: s.id}, s.name)));
   const q = () => `from=${from.value}&to=${to.value}`;
-  main.replaceChildren(h('h1', null, 'Reports'), h('h2', null, 'Create a report'),
+  main.replaceChildren(h('div', {class: 'page'}, h('h1', null, 'Reports'), h('h2', null, 'Create a report'),
     h('div', {class: 'panel'}, h('div', {class: 'form'}, h('label', null, 'From', from), h('label', null, 'To', to), h('label', null, 'Server', srv)),
       h('div', {class: 'row', style: 'margin-top:16px'}, h('button', {class: 'primary', onclick: act(async () => { const r = await api(`/reports?${q()}${srv.value ? '&server=' + srv.value : ''}`, 'POST'); toast('Report created'); await reportsPage(id); $(`a[href="/reports/${r.id}"]`)?.focus(); })}, 'Create report'),
         h('button', {onclick: act(async () => { const s = srv.value || (st.servers.length === 1 && st.servers[0].id); if (!s) throw Error('Choose one server for the CSV'); if (from.value > to.value) throw Error('The start date must be before the end date'); location = `/api/servers/${s}/export.csv?${q()}`; })}, 'Download CSV'))),
@@ -220,13 +315,13 @@ async function reportsPage(id) {
     list.length ? h('div', {class: 'panel scroll'}, h('table', null, h('tr', null, ['Report', 'Type', 'Created', ''].map(t => h('th', null, t))), list.map(r => h('tr', null,
       h('td', null, h('a', {href: '/reports/' + r.id, target: '_blank'}, r.title)), h('td', null, r.kind[0].toUpperCase() + r.kind.slice(1)), h('td', null, when(r.created)),
       h('td', {style: 'text-align:right'}, h('a', {class: 'link', href: `/reports/${r.id}?download=1`}, 'Download'), h('button', {class: 'link danger', onclick: act(async () => { if (!confirm(`Delete “${r.title}”?`)) return; await api('/reports/' + r.id, 'DELETE'); await reportsPage(id); })}, 'Delete'))))))
-      : h('p', {class: 'muted'}, 'No reports yet. Automatic reports appear here; choose how often in Settings.'));
+      : h('p', {class: 'muted'}, 'No reports yet. Automatic reports appear here; choose how often in Settings.')));
 }
 
 async function settingsPage(id) {
   const [list, st] = await Promise.all([api('/settings'), api('/status')]);
   if (id !== visit) return;
-  setAlertCount(st.alerts);
+  frame(st);
   const again = () => settingsPage(id), slot = h('div');
   const inputs = {}, clear = {}, groups = [...new Set(list.map(x => x.group))];
   const field = x => {
@@ -241,26 +336,31 @@ async function settingsPage(id) {
     await api('/settings', 'PUT', v);
   };
   const edit = s => slot.replaceChildren(serverForm(s, again));
-  main.replaceChildren(h('h1', null, 'Settings'), h('h2', null, 'Servers'),
+  main.replaceChildren(h('div', {class: 'page'}, h('h1', null, 'Settings'), h('h2', null, 'Servers'),
     st.servers.length > 0 && h('div', {class: 'panel scroll'}, h('table', null, st.servers.map(s => h('tr', null, h('td', null, h('strong', null, s.name), h('div', {class: 'muted'}, s.url)), h('td', null, STATE[s.state] || 'Waiting'),
-      h('td', {style: 'text-align:right'}, h('button', {class: 'link', onclick: () => edit(s)}, 'Edit'), h('button', {class: 'link danger', onclick: act(async () => { if (!confirm(`Remove ${s.name} and all its collected history?`)) return; await api('/servers/' + s.id, 'DELETE'); await again(); })}, 'Remove')))))),
+      h('td', {style: 'text-align:right'}, h('button', {class: 'link', onclick: () => edit(s)}, 'Edit'), s.logs && h('button', {class: 'link', onclick: act(async () => slot.replaceChildren(await connectLogs(s)))}, 'New log key'), s.logs && h('button', {class: 'link danger', onclick: act(async () => { if (!confirm(`Disconnect the logs of ${s.name} and delete its collected entries?`)) return; await api(`/servers/${s.id}/log-key`, 'DELETE'); await again(); })}, 'Remove logs'), h('button', {class: 'link danger', onclick: act(async () => { if (!confirm(`Remove ${s.name} and all its collected history?`)) return; await api('/servers/' + s.id, 'DELETE'); await again(); })}, 'Remove')))))),
     slot, h('button', {style: 'margin-top:12px', onclick: () => edit(null)}, 'Add server'),
     h('form', {onsubmit: async e => { e.preventDefault(); try { await save(); toast('Settings saved'); await again(); } catch (x) { toast(x.message); } }},
       groups.map(g => [h('h2', null, g), h('div', {class: 'panel form'}, list.filter(x => x.group === g).map(field))]),
       h('div', {class: 'row', style: 'margin-top:20px'}, h('button', {class: 'primary'}, 'Save settings'),
-        h('button', {type: 'button', onclick: act(async () => { await save(); toast((await api('/notify/test', 'POST')).message); })}, 'Save and send a test notification'))));
+        h('button', {type: 'button', onclick: act(async () => { await save(); toast((await api('/notify/test', 'POST')).message); })}, 'Save and send a test notification')))));
 }
 
 /* ---------- routing ---------- */
-const pages = {'': overview, alerts: alertsPage, reports: reportsPage, settings: settingsPage};
+const pages = {'': overview, logs: logsPage, alerts: alertsPage, reports: reportsPage, settings: settingsPage};
 async function go() {
   clearTimeout(timer);
   const id = ++visit, name = location.hash.replace(/^#\/?/, ''), page = pages[name] ? name : '';
   document.querySelectorAll('nav a').forEach(a => a.getAttribute('href') === '#/' + page ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current'));
   try { await pages[page](id); } catch (e) { if (id === visit && !main.children.length) main.replaceChildren(h('p', null, `Could not load this page: ${e.message}`)); else toast(e.message); }
   // refresh the live views, but not while someone is hovering a chart or filling in a form
-  const again = () => { if (id !== visit) return; if (document.hidden || main.querySelector('form') || $('.tip:not([hidden])') || main.contains(document.activeElement)) timer = setTimeout(again, 5000); else go(); };
+  const again = () => { if (id !== visit) return; if (document.hidden || main.querySelector('form') || asTable || $('.tip:not([hidden])') || main.contains(document.activeElement)) timer = setTimeout(again, 5000); else go(); };
   if (page === '' || page === 'alerts') timer = setTimeout(again, 60000);
 }
+const THEMES = {'': 'Theme: auto', light: 'Theme: light', dark: 'Theme: dark'};
+const showTheme = () => $('#theme').textContent = THEMES[root.dataset.theme || ''];
+$('#theme').title = 'Change colours';
+$('#theme').onclick = () => { const k = Object.keys(THEMES), t = k[(k.indexOf(root.dataset.theme || '') + 1) % 3]; if (t) root.dataset.theme = t; else delete root.dataset.theme; store.set('theme', t); showTheme(); };
+showTheme();
 addEventListener('hashchange', () => { main.replaceChildren(); go(); scrollTo(0, 0); });
 go();

@@ -4,7 +4,8 @@ Self-hosted monitoring for Nextcloud. It polls the External monitoring API (the 
 
 - **Dashboard:** uptime, response time, CPU, memory, disk, database, files, active users, shares, PHP, caches and pending updates, from 24 hours to 1 year
 - **Reports:** daily, weekly or monthly, plus any date range, as HTML (print to PDF) or CSV, with optional email delivery
-- **Alerts:** offline, low disk, disk projected full, memory, CPU load, long maintenance mode, rejected token, open public links, updates
+- **Logs (optional):** sign-ins, failed sign-ins, opened and changed files, sharing, admin changes, Nextcloud errors and web requests, with search and CSV
+- **Alerts:** offline, repeated failed sign-ins, low disk, disk projected full, memory, CPU load, long maintenance mode, rejected token, open public links, updates
 - **Notifications:** ntfy, Discord, Slack, Teams, generic JSON webhook, SMTP
 - **Integrations:** Prometheus at `/metrics`, JSON at `/api/status`
 - One container, SQLite storage, several Nextcloud servers
@@ -50,6 +51,23 @@ The image is `ghcr.io/andyxheli/nextmonitoring:latest` (amd64 and arm64), built 
 
 Everything on the Settings page can also be set by an upper-case variable of the same key in `app/config.py`, such as `POLL_SECONDS` or `SMTP_HOST`. Add it to `environment` in the compose file. Values saved in the UI win.
 
+## Logs
+
+Nextcloud's monitoring API has no logs, so a small forwarder on the Nextcloud server sends them. Open **Logs > Connect logs** and run the command it shows. It needs systemd, Python 3.7+ and root, and it:
+
+- installs a service that only reads the log files, and connects out to NextMonitoring (no open port)
+- turns on Nextcloud's audit log: enables the `admin_audit` app and adds it to `log.condition`
+- drops thumbnail and cache entries, and removes query strings before sending
+- keeps its place, so entries written while NextMonitoring is offline arrive later
+
+Entries hold user names, IP addresses and file names. They are kept for 30 days by default (Settings > Collection). Behind a reverse proxy, set `trusted_proxies` in Nextcloud or every address will be the proxy's.
+
+Status: `systemctl status nextmonitoring-agent`. To remove the forwarder:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/AndyXheli/NextMonitoring/main/agent/install.sh | sudo sh -s -- --uninstall
+```
+
 ## Prometheus
 
 ```yaml
@@ -64,7 +82,7 @@ Everything on the Settings page can also be set by an upper-case variable of the
 - Nextcloud and SMTP credentials are stored unencrypted in the `/data` volume. Protect that volume and its backups.
 - A rejected token slows polling to every 15 minutes so Nextcloud's brute-force protection doesn't block the address.
 - The API reports free disk space but not total size, so disk rules use GB and days left, not percent.
-- The API has totals only: no per-user storage and no file activity.
+- The API has totals only: no per-user storage. File activity needs the log forwarder.
 - Operating system status (security updates, reboot needed) appears with the Monitoring app of Nextcloud 36 and later.
 
 ## Development

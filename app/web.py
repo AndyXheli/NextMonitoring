@@ -1,4 +1,7 @@
+import csv
+import hashlib
 import hmac
+import io
 import json
 import os
 import re
@@ -9,7 +12,7 @@ from datetime import datetime, timedelta
 
 from flask import Flask, Response, abort, jsonify, request, send_from_directory
 
-from . import __version__, config, db, monitor, nextcloud, notify, report
+from . import __version__, config, db, logs, monitor, nextcloud, notify, report
 
 app = Flask(__name__, static_folder="static", static_url_path="/static")
 app.config["MAX_CONTENT_LENGTH"] = 256 * 1024
@@ -38,7 +41,7 @@ def same(a, b):
 
 @app.before_request
 def guard():
-    if request.path == "/healthz":
+    if request.path in ("/healthz", "/api/ingest"):  # ingest checks its own key
         return
     if API_TOKEN and request.path in TOKEN_PATHS:
         if same(request.headers.get("Authorization"), f"Bearer {API_TOKEN}"):
@@ -118,7 +121,10 @@ def public(s):
         r = c.execute("SELECT * FROM samples WHERE server_id=? AND state='up' ORDER BY ts DESC LIMIT 1", (s["id"],)).fetchone()
         if r:
             latest = {m: r[m] for m in db.METRICS}
-    return {k: s[k] for k in ("id", "name", "url", "state", "error", "last_poll", "last_ok", "updates_at")} | {
+        since = c.execute("""SELECT MIN(ts) FROM samples WHERE server_id=? AND ts>COALESCE(
+            (SELECT MAX(ts) FROM samples WHERE server_id=? AND state!=?),0)""", (s["id"], s["id"], s["state"])).fetchone()[0]
+    return {k: s[k] for k in ("id", "name", "url", "state", "error", "last_poll", "last_ok", "updates_at", "agent_seen")} | {
+        "since": since, "logs": bool(s["log_key"]), "agent_files": json.loads(s["agent_files"] or "{}"),
         "verify_tls": bool(s["verify_tls"]), "info": json.loads(s["info"] or "{}"),
         "updates": json.loads(s["updates"] or "null"), "latest": latest}
 
@@ -209,6 +215,88 @@ def poll_now(sid):
     if s["state"] != "auth":  # keep the back-off after a rejected token
         monitor.poll(s)
     return jsonify(ok=True)
+
+
+def key_hash(key):
+    return hashlib.sha256(key.encode()).hexdigest()
+
+
+@app.post("/api/servers/<int:sid>/log-key")
+def new_log_key(sid):
+    """A new key replaces the old one. Only its hash is kept."""
+    need(sid)
+    key = secrets.token_urlsafe(32)
+    with db.connect() as c:
+        c.execute("UPDATE servers SET log_key=? WHERE id=?", (key_hash(key), sid))
+    return jsonify(key=key)
+
+
+@app.delete("/api/servers/<int:sid>/log-key")
+def drop_log_key(sid):
+    need(sid)
+    with db.connect() as c:
+        c.execute("UPDATE servers SET log_key=NULL, agent_seen=NULL, agent_files=NULL WHERE id=?", (sid,))
+        c.execute("DELETE FROM logs WHERE server_id=?", (sid,))
+    return jsonify(ok=True)
+
+
+@app.post("/api/ingest")
+def ingest():
+    key = (request.headers.get("Authorization") or "").removeprefix("Bearer ").strip()
+    with db.connect() as c:
+        s = c.execute("SELECT id FROM servers WHERE log_key=?", (key_hash(key),)).fetchone() if key else None
+    if not s:
+        time.sleep(0.5)
+        return jsonify(error="Unknown log key"), 401
+    request.max_content_length = 8 * 1024 * 1024
+    b = body()
+    entries, files = b.get("entries"), b.get("files")
+    if not isinstance(entries, list) or len(entries) > 1000:
+        raise ValueError("Send up to 1000 entries")
+    n = logs.store(s["id"], entries)
+    seen = {str(k)[:300]: bool(v) for k, v in list(files.items())[:10]} if isinstance(files, dict) else {}
+    with db.connect() as c:
+        c.execute("UPDATE servers SET agent_seen=?, agent_files=? WHERE id=?", (time.time(), json.dumps(seen), s["id"]))
+    return jsonify(stored=n)
+
+
+def log_filter():
+    a = request.args
+    return dict(kind=a.get("kind"), q=(a.get("q") or "").strip()[:200], failed=a.get("failed") == "1")
+
+
+@app.get("/api/servers/<int:sid>/logs")
+def get_logs(sid):
+    need(sid)
+    (start, end), f = period(), log_filter()
+    end += 300  # allow for a clock that runs slightly ahead
+    before = None
+    if request.args.get("before"):
+        try:
+            ts, i = request.args["before"].split(":")
+            before = (float(ts), int(i))
+        except ValueError:
+            raise ValueError("Invalid position")
+    out = {"entries": logs.find(sid, start, end, before=before, limit=101, **f)}
+    out["more"] = len(out["entries"]) > 100
+    out["entries"] = out["entries"][:100]
+    if not before:
+        out |= {"overview": logs.overview(sid, start, end), "histogram": logs.histogram(sid, start, end - 300, **f)}
+    return jsonify(out)
+
+
+@app.get("/api/servers/<int:sid>/logs.csv")
+def logs_csv(sid):
+    need(sid)
+    (start, end), f = period(), log_filter()
+    # a leading = + - @ would run as a formula when the file is opened in a spreadsheet
+    safe = lambda v: "'" + v if isinstance(v, str) and v[:1] in ("=", "+", "-", "@", "\t", "\r") else v
+    out = io.StringIO()
+    w = csv.writer(out)
+    w.writerow(["time", "type", "action", "user", "ip", "target", "detail", "client"])
+    for r in logs.find(sid, start, end + 300, limit=100_000, **f):
+        w.writerow([config.local(r["ts"]).isoformat()] + [safe(r[k]) for k in ("kind", "action", "user", "ip", "target", "detail", "agent")])
+    return Response(out.getvalue(), mimetype="text/csv", headers={"Content-Disposition": 'attachment; filename="nextcloud-logs.csv"'})
 
 
 @app.get("/api/alerts")

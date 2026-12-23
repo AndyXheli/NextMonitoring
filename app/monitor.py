@@ -5,7 +5,7 @@ import time
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 
-from . import db, nextcloud, notify, report
+from . import db, logs, nextcloud, notify, report
 
 LEVELS = ["info", "warning", "critical"]
 AUTH_BACKOFF = 900  # repeated bad tokens trip Nextcloud's brute-force protection
@@ -90,6 +90,11 @@ def evaluate(srv, now, state, error, m, info, updates, st):
     rules["offline"] = (True if _fails[sid] >= st["down_after"] else (None if state == "down" else False),
                         "critical", f"Not reachable: {error}")
     rules["token"] = (None if state == "down" else state == "auth", "critical", error)
+    if srv["log_key"]:
+        lim = st["failed_logins"]
+        with db.connect() as c:
+            n = logs.failed_count(c, sid, now - 600, now + 300)
+        rules["failed_logins"] = (lim is not None and n > lim, "warning", f"{n} failed sign-ins in 10 minutes")
     if state == "maintenance":
         with db.connect() as c:
             since = c.execute("""SELECT MIN(ts) FROM samples WHERE server_id=? AND ts>COALESCE(
@@ -153,6 +158,7 @@ def housekeeping(st):
     for s in db.servers():
         db.rollup(s["id"])
     db.prune(st["raw_days"], st["hourly_days"])
+    logs.prune(st["log_days"])
 
 
 def loop(stop):

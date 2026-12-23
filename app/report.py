@@ -6,7 +6,7 @@ import time
 from datetime import datetime, timedelta
 from html import escape
 
-from . import db, notify
+from . import db, logs, notify
 from .config import TZ, local
 
 
@@ -125,6 +125,14 @@ def server_section(srv, start, end, st):
 <h3>Load and activity</h3><div class="wrap"><table><tr><th></th><th>Average</th><th>Peak</th></tr>{perf}</table></div>
 <h3>Trends</h3><div class="charts">{chart("Free disk space", d, "free_bytes", size, False)}{chart("Files", d, "files", count, False)}{chart("Active users in the last hour", d, "active1h", lambda v: f"{v:.1f}" if v % 1 else f"{v:.0f}")}{chart("Memory used", d, "mem_pct", pct)}{chart("CPU load (15 min)", d, "load15", dec)}{chart("Response time", d, "latency", ms)}</div>
 <h3>Alerts</h3>{f'<div class="wrap"><table class="l"><tr><th>Started</th><th>Severity</th><th>What happened</th><th>Lasted</th></tr>{events}</table></div>' if events else '<p>None in this period.</p>'}"""
+    lo = logs.overview(srv["id"], start, end)
+    if lo["kinds"]:
+        rows = "".join(f"<tr><td>{n}</td><td>{count(v)}</td></tr>" for n, v in (
+            ("Sign-ins", lo["signins"]), ("Failed sign-ins", lo["failed"]), ("File events", lo["kinds"].get("file", 0)),
+            ("Sharing events", lo["kinds"].get("share", 0)), ("Errors in the Nextcloud log", lo["errors"])))
+        names = lambda items: ", ".join(f"{e(i['name'])} ({count(i['n'])})" for i in items) or "None"
+        body += (f"<h3>Access</h3><table>{rows}</table><p>Most file activity: {names(lo['users'])}</p>"
+                 f"<p>Failed sign-ins by address: {names(lo['failed_ips'])}</p>")
     end_now = end > time.time() - 2 * 86400
     if end_now:
         up = json.loads(srv["updates"] or "{}")

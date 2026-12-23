@@ -2,18 +2,25 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>NextMonitoring</title>
 <link rel="icon" href="/static/icon.svg">
 <link rel="stylesheet" href="/static/style.css">
+<script src="/static/theme.js"></script>
 </head>
 <body>
-<header>
-  <a class="brand" href="#/"><img src="/static/icon.svg" alt="" width="26" height="26">NextMonitoring</a>
+<aside id="rail">
+  <a class="brand" href="#/">NextMonitoring</a>
+  <div id="servers"></div>
   <nav aria-label="Main">
-    <a href="#/">Overview</a><a href="#/alerts">Alerts<span id="alert-count" hidden></span></a><a href="#/reports">Reports</a><a href="#/settings">Settings</a>
+    <a href="#/"><svg viewBox="0 0 24 24"><path d="M3 13h4l3-8 4 14 3-6h4"/></svg>Overview</a>
+    <a href="#/logs"><svg viewBox="0 0 24 24"><path d="M4 6h2M10 6h10M4 12h2M10 12h10M4 18h2M10 18h10"/></svg>Logs</a>
+    <a href="#/alerts"><svg viewBox="0 0 24 24"><path d="M6 17V11a6 6 0 0 1 12 0v6l2 1H4zM10 21h4"/></svg>Alerts<span id="alert-count" hidden></span></a>
+    <a href="#/reports"><svg viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6zM9 12h6M9 16h6"/></svg>Reports</a>
+    <a href="#/settings"><svg viewBox="0 0 24 24"><path d="M4 7h9M17 7h3M4 17h3M11 17h9M15 5v4M9 15v4"/></svg>Settings</a>
   </nav>
-</header>
+  <button id="theme" type="button"></button>
+</aside>
 <main id="main"></main>
 <div id="toast" role="status" aria-live="polite"></div>
 <script src="/static/app.js"></script>
