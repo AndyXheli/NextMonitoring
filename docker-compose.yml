@@ -1,0 +1,27 @@
+services:
+  nextmonitoring:
+    build: .
+    image: nextmonitoring:latest
+    container_name: nextmonitoring
+    restart: unless-stopped
+    ports:
+      - "${HOST_PORT:-8080}:8080"
+    environment:
+      TZ: ${TZ:-America/Chicago}
+      ADMIN_USER: ${ADMIN_USER:-admin}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?Set ADMIN_PASSWORD}
+      # Optional: adds the first server at startup. Servers can also be added in the web UI.
+      NEXTCLOUD_URL: ${NEXTCLOUD_URL:-}
+      NEXTCLOUD_TOKEN: ${NEXTCLOUD_TOKEN:-}
+      NEXTCLOUD_NAME: ${NEXTCLOUD_NAME:-}
+      # Optional: bearer token for /metrics (Prometheus) and /api/status (Home Assistant)
+      API_TOKEN: ${API_TOKEN:-}
+    volumes:
+      - nextmonitoring-data:/data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+
+volumes:
+  nextmonitoring-data:
