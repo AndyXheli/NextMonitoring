@@ -27,12 +27,14 @@ This replaces any existing serverinfo token, so update other tools that use it.
 git clone https://github.com/AndyXheli/NextMonitoring.git
 cd NextMonitoring
 cp .env.example .env    # set ADMIN_PASSWORD at least
-docker compose up -d --build
+docker compose up -d
 ```
 
 Open `http://<host>:8080`, sign in as `admin`, and add your server.
 
 **Portainer:** Stacks > Add stack > Repository, use this repository's URL, and set `ADMIN_PASSWORD` under environment variables.
+
+The image is `ghcr.io/andyxheli/nextmonitoring:latest` (amd64 and arm64), built by GitHub Actions on every push to `main`. To update: `docker compose pull && docker compose up -d`, or redeploy in Portainer with **Re-pull image** on.
 
 ## Environment variables
 
@@ -68,6 +70,7 @@ Everything on the Settings page can also be set by an upper-case variable of the
 ## Development
 
 ```bash
+docker build -t ghcr.io/andyxheli/nextmonitoring:latest .        # build the image locally
 pip install -r requirements.txt pytest
 python -m pytest tests
 python tests/mock_nextcloud.py                                   # fake Nextcloud on port 9099, token: test-token

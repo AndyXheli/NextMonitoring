@@ -1,7 +1,6 @@
 services:
   nextmonitoring:
-    build: .
-    image: nextmonitoring:latest
+    image: ghcr.io/andyxheli/nextmonitoring:latest
     container_name: nextmonitoring
     restart: unless-stopped
     ports:
@@ -17,11 +16,11 @@ services:
       # Optional: bearer token for /metrics (Prometheus) and /api/status (Home Assistant)
       API_TOKEN: ${API_TOKEN:-}
     volumes:
-      - nextmonitoring-data:/data
+      - data:/data
     security_opt:
       - no-new-privileges:true
     cap_drop:
       - ALL
 
 volumes:
-  nextmonitoring-data:
+  data:
