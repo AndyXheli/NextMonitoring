@@ -104,10 +104,24 @@ def test_tabs_and_report(srv, places):
     assert "RU (0 in, 1 failed)" in html and "None found" in html
 
 
+def test_files_by_address(srv, places):
+    k = key(srv)
+    feed(k, ('Login successful: "andy"', "203.0.113.6", 60), ('Login failed: "root"', "203.0.113.5", 55))
+    send(k, [{"kind": "audit", "pos": f"7:{i}", "entry": line(f'File with id "{i}" accessed: "/andy/files/{i}.txt"', user="andy", ip=ip, ago=40)}
+             for i, ip in enumerate(["203.0.113.6", "203.0.113.6", "198.51.100.1"])])
+    r = c.get(f"/api/servers/{srv}/logs?hours=1&tab=activity", auth=AUTH).json
+    a = {x["ip"]: x for x in r["addresses"]}
+    assert r["overview"]["audit"] and a["203.0.113.6"]["files"] == 2 and a["203.0.113.6"]["users"] == ["andy"] and a["203.0.113.6"]["place"] == "Tirana, AL"
+    assert a["203.0.113.5"]["users"] == [] and a["203.0.113.5"]["failed"] == 1  # a name that was only tried is not a user
+    f = c.get(f"/api/servers/{srv}/logs?hours=1&tab=activity&kind=file&ip=203.0.113.6", auth=AUTH).json["entries"]
+    assert sorted(e["target"] for e in f) == ["0.txt", "1.txt"] and all(e["ip"] == "203.0.113.6" for e in f)
+
+
 def test_activity_without_audit_log(srv, places):
     k = key(srv)
     feed(k, ("Login failed: 'x' (Remote IP: 'y')", "203.0.113.5", 50), ("Other", "198.51.100.1", 45), source="nextcloud")
     assert len(c.get(f"/api/servers/{srv}/logs?hours=1&tab=activity", auth=AUTH).json["entries"]) == 1
+    assert not c.get(f"/api/servers/{srv}/logs?hours=1&tab=activity", auth=AUTH).json["overview"]["audit"]
 
 
 def test_lookup_basics():

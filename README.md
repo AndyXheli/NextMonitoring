@@ -58,12 +58,12 @@ Nextcloud's monitoring API has no logs, so a small forwarder on the Nextcloud se
 
 - installs a service that only reads the log files, and connects out to NextMonitoring (no open port)
 - turns on Nextcloud's audit log: enables the `admin_audit` app and adds it to `log.condition`
-- drops thumbnail and cache entries, and removes query strings before sending
+- drops internal cache entries, keeps each photo preview once per user, address and hour, and removes query strings before sending
 - keeps its place, so entries written while NextMonitoring is offline arrive later
 
 Entries hold user names, IP addresses and file names. They are kept for 30 days by default (Settings > Collection). Behind a reverse proxy, set `trusted_proxies` in Nextcloud or every address will be the proxy's.
 
-Status: `systemctl status nextmonitoring-agent`. To remove the forwarder:
+Status: `systemctl status nextmonitoring-agent`. To update the forwarder, run the command below with `--update`. To remove the forwarder:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/AndyXheli/NextMonitoring/main/agent/install.sh | sudo sh -s -- --uninstall

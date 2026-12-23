@@ -265,12 +265,14 @@ def ingest():
 def log_filter():
     a = request.args
     return dict(kind=a.get("kind"), q=(a.get("q") or "").strip()[:200], failed=a.get("failed") == "1",
-                tab=a.get("tab"), level=a.get("level", type=int))
+                tab=a.get("tab"), level=a.get("level", type=int), ip=a.get("ip"))
 
 
 def with_place(rows, key="ip"):
     for r in rows:
         r["place"] = geo.label(geo.lookup(r[key])) if r[key] else None
+        if "agent" in r:
+            r["device"] = logs.device(r["agent"])
     return rows
 
 
@@ -292,6 +294,8 @@ def get_logs(sid):
     if not before:
         o = logs.overview(sid, start, end)
         with_place(o["failed_ips"], "name")
+        if f["tab"] == "activity":
+            out["addresses"] = with_place(logs.addresses(sid, start, end, f["q"]))
         out |= {"overview": o, "histogram": logs.histogram(sid, start, end - 300, **f)}
     return jsonify(out)
 
@@ -321,9 +325,9 @@ def logs_csv(sid):
     safe = lambda v: "'" + v if isinstance(v, str) and v[:1] in ("=", "+", "-", "@", "\t", "\r") else v
     out = io.StringIO()
     w = csv.writer(out)
-    w.writerow(["time", "type", "action", "user", "ip", "place", "target", "detail", "client"])
+    w.writerow(["time", "type", "action", "user", "ip", "place", "target", "detail", "device", "client"])
     for r in with_place(logs.find(sid, start, end + 300, limit=100_000, **f)):
-        w.writerow([config.local(r["ts"]).isoformat()] + [safe(r[k]) for k in ("kind", "action", "user", "ip", "place", "target", "detail", "agent")])
+        w.writerow([config.local(r["ts"]).isoformat()] + [safe(r[k]) for k in ("kind", "action", "user", "ip", "place", "target", "detail", "device", "agent")])
     return Response(out.getvalue(), mimetype="text/csv", headers={"Content-Disposition": 'attachment; filename="nextcloud-logs.csv"'})
 
 

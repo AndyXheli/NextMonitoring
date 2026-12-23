@@ -15,6 +15,7 @@ from app import db, logs, report, web
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 AGENT = os.path.join(ROOT, "agent", "nextmonitoring_agent.py")
 c = web.app.test_client()
+PV = 'Preview accessed: (id: "%s", width: "256", height: "256" crop: "1", mode: "fill", path: "/a/files/P/x.jpg")'
 
 
 def line(msg, user="--", ip="203.0.113.9", level=1, ago=60, **kw):
@@ -104,22 +105,22 @@ def test_agent_end_to_end(srv, tmp_path):
             return d.execute("SELECT COUNT(*) FROM logs").fetchone()[0]
 
     add = lambda *m: log.open("a").write("".join(json.dumps(line(x)) + "\n" for x in m))
-    add('Login successful: "a"', 'Preview accessed: (id: "1")', *(f'File with id "{i}" created: "/a/files/{i}"' for i in range(1200)))
-    assert run().returncode == 0 and total() == 1201
+    add('Login successful: "a"', 'Cache entry inserted', *([PV % 1] * 5), *(f'File with id "{i}" created: "/a/files/{i}"' for i in range(1200)))
+    assert run().returncode == 0 and total() == 1202  # five previews of one picture count once
     log.open("a").write('{"partial": ')
-    assert run().returncode == 0 and total() == 1201
+    assert run().returncode == 0 and total() == 1202
     log.write_text(log.read_text().replace('{"partial": ', ""))
     # rotated while the agent was stopped: the end of the old file must still arrive
     add('Login successful: "late"')
     log.rename(tmp_path / "audit.log.1")
     add('Login successful: "new"')
     assert run().returncode == 0 and run().returncode == 0
-    assert total() == 1203
+    assert total() == 1204
     with db.connect() as d:
         assert not d.execute("SELECT 1 FROM logs WHERE detail LIKE '%SECRET%'").fetchone()  # query strings stay on the server
     cfg.write_text(cfg.read_text().replace('"key": "', '"key": "bad'))
     add('Login successful: "x"')
-    assert run().returncode == 1 and total() == 1203
+    assert run().returncode == 1 and total() == 1204
     s.shutdown()
 
 
@@ -137,3 +138,15 @@ def test_removing_logs(srv):
     assert c.delete(f"/api/servers/{srv}/log-key", headers=H, auth=AUTH).status_code == 200
     with db.connect() as d:
         assert d.execute("SELECT COUNT(*) FROM logs").fetchone()[0] == 0
+
+
+def test_previews_and_devices(srv):
+    d = logs.device
+    assert d("Mozilla/5.0 (Macintosh) mirall/4.0.1 (Nextcloud, macos)") == "Nextcloud desktop on macOS"
+    assert d("Mozilla/5.0 (iPhone) Nextcloud-iOS/7.1") == "Nextcloud for iOS" and d("Mozilla/5.0 (Android) Nextcloud-android/3.30") == "Nextcloud for Android"
+    assert d("Mozilla/5.0 (Windows NT 10.0) AppleWebKit/537 Chrome/143.0 Safari/537 Edg/143.0") == "Edge on Windows"
+    assert d("rclone/v1.70") == "rclone" and d(None) is None
+    send(key(srv), [{"kind": "audit", "pos": "1:1", "entry": line(PV % 1, user="a")}, {"kind": "audit", "pos": "1:2", "entry": line("Logout occurred", user="a")}])
+    get = lambda q: c.get(f"/api/servers/{srv}/logs?hours=1&tab=activity{q}", auth=AUTH).json
+    assert len(get("")["entries"]) == 1 and get("&kind=preview")["entries"][0]["target"] == "P/x.jpg"
+    assert get("")["addresses"][0]["previews"] == 1 and len(get("&kind=anyfile&ip=203.0.113.9")["entries"]) == 1

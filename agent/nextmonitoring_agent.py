@@ -10,13 +10,15 @@ import time
 import urllib.error
 import urllib.request
 
-VERSION = 1
+VERSION = 2
 CONFIG = os.environ.get("NM_CONFIG", "/etc/nextmonitoring-agent.json")
 STATE = os.path.join(os.environ.get("STATE_DIRECTORY", "/var/lib/nextmonitoring-agent"), "state.json")
 BACKLOG = 5_000_000  # how much of an existing file to send on first start
 BATCH = 500
-# Written for every thumbnail or internal step; they would bury everything else
-NOISE = ("Preview accessed", "Cache entry ", "Login attempt:", "UserID assigned", "UserID unassigned")
+# Internal steps that would bury everything else
+NOISE = ("Cache entry ", "Login attempt:", "UserID assigned", "UserID unassigned")
+PREVIEW = re.compile(r'Preview accessed: .*path: "(.*)"\)$', re.S)
+seen_previews = set()
 QUERY = re.compile(r'\?[^\s"]*')  # query strings can hold tokens and never leave this server
 
 
@@ -36,6 +38,14 @@ def trim(kind, line):
     msg = str(e.get("message") or "")
     if kind == "audit" and msg.startswith(NOISE):
         return None
+    m = PREVIEW.match(msg) if kind == "audit" else None
+    if m:  # one gallery page asks for hundreds: keep each picture once per user, address and hour
+        key = hash((e.get("user"), e.get("remoteAddr"), str(e.get("time"))[:13], m.group(1)))
+        if key in seen_previews:
+            return None
+        if len(seen_previews) > 50000:
+            seen_previews.clear()
+        seen_previews.add(key)
     out = {k: str(e.get(k) or "")[:300] for k in ("time", "remoteAddr", "user", "app", "method", "userAgent")}
     exc = e.get("exception")
     out.update(level=e.get("level"), message=msg[:1500], url=QUERY.sub("", str(e.get("url") or ""))[:500],

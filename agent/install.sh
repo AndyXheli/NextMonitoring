@@ -6,13 +6,14 @@
 #   --enable-audit    turn on Nextcloud's audit log (sign-ins, file access, sharing)
 #   --web-log FILE    also send this Apache or nginx access log (combined format)
 #   --insecure        accept a self-signed certificate on NextMonitoring
+#   --update          fetch the latest forwarder and keep the settings (needs nothing else)
 #   --uninstall       remove the forwarder
 set -eu
 SRC=${NM_SOURCE:-https://raw.githubusercontent.com/AndyXheli/NextMonitoring/main/agent}
 BIN=/usr/local/lib/nextmonitoring/agent.py
 CONF=/etc/nextmonitoring-agent.json
 UNIT=/etc/systemd/system/nextmonitoring-agent.service
-URL= KEY= NC=/var/www/nextcloud AUDIT= WEB= INSECURE= REMOVE=
+URL= KEY= NC=/var/www/nextcloud AUDIT= WEB= INSECURE= REMOVE= UPDATE=
 die() { echo "Error: $*" >&2; exit 1; }
 while [ $# -gt 0 ]; do
   case $1 in
@@ -26,6 +27,7 @@ while [ $# -gt 0 ]; do
     --enable-audit) AUDIT=1 ;;
     --insecure) INSECURE=1 ;;
     --uninstall) REMOVE=1 ;;
+    --update) UPDATE=1 ;;
     *) die "unknown option $1" ;;
   esac
   shift
@@ -36,6 +38,20 @@ if [ -n "$REMOVE" ]; then
   rm -rf "$UNIT" "$CONF" /usr/local/lib/nextmonitoring /var/lib/nextmonitoring-agent
   systemctl daemon-reload
   echo "Removed. Nextcloud's audit log setting was left as it is."
+  exit 0
+fi
+fetch() {
+  mkdir -p "$(dirname "$BIN")"
+  if [ -f "$SRC/nextmonitoring_agent.py" ]; then cp "$SRC/nextmonitoring_agent.py" "$BIN.new"
+  else curl -fsSL "$SRC/nextmonitoring_agent.py" -o "$BIN.new"; fi
+  chmod 755 "$BIN.new"
+  mv "$BIN.new" "$BIN"
+}
+if [ -n "$UPDATE" ]; then
+  [ -f "$CONF" ] || die "the forwarder is not installed here. Use Connect logs in NextMonitoring"
+  fetch
+  systemctl restart nextmonitoring-agent
+  echo "Updated."
   exit 0
 fi
 [ -n "$URL" ] && [ -n "$KEY" ] || die "--url and --key are required"
@@ -62,10 +78,7 @@ if [ -n "$AUDIT" ]; then
   fi
 fi
 
-mkdir -p "$(dirname "$BIN")"
-if [ -f "$SRC/nextmonitoring_agent.py" ]; then cp "$SRC/nextmonitoring_agent.py" "$BIN"
-else curl -fsSL "$SRC/nextmonitoring_agent.py" -o "$BIN"; fi
-chmod 755 "$BIN"
+fetch
 umask 077
 python3 - "$CONF" "$URL" "$KEY" "$INSECURE" "$MAIN" "$AUD" "$WEB" <<'PY'
 import json, sys

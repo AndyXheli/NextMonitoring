@@ -135,7 +135,7 @@ function frame(st) {
   badge($('#alert-count'), st.alerts.filter(a => a.severity !== 'info').length, 'open');
   badge($('#finding-count'), st.findings.length, 'to review');
   $('#servers').hidden = st.servers.length < 2;
-  if (st.servers.length > 1) $('#servers').replaceChildren(h('select', {'aria-label': 'Server', onchange: e => { current = +e.target.value; store.set('server', current); go(); }},
+  if (st.servers.length > 1) $('#servers').replaceChildren(h('select', {'aria-label': 'Server', onchange: e => { current = +e.target.value; store.set('server', current); for (const t of ['activity', 'logs']) filter[t].q = ''; go(); }},
     st.servers.map(x => h('option', {value: x.id, selected: x.id === current}, x.name + (x.state && x.state !== 'up' ? ` (${STATE[x.state].toLowerCase()})` : '')))));
   return s;
 }
@@ -175,7 +175,7 @@ async function overview(id) {
       h('div', {class: 'split'},
         h('section', null, h('h2', null, 'Needs attention'), open.length ? h('ul', {class: 'list'}, open.map(a => h('li', null, sev(a.severity), h('span', null, a.message), h('time', null, ago(a.opened))))) : h('p', {class: 'muted'}, 'Nothing right now.')),
         h('section', null, h('div', {class: 'row between'}, h('h2', null, 'Recent activity'), recent && h('a', {href: '#/activity', style: 'margin-top:26px'}, 'All activity')),
-          recent ? recent.entries.length ? h('ul', {class: 'list'}, recent.entries.slice(0, 6).map(e => h('li', null, h('strong', {class: e.action.startsWith('Failed') ? 'danger' : null}, e.action), h('span', {class: 'ell'}, [e.user, e.target].filter(Boolean).join(': ') || e.ip || ''), h('time', null, ago(e.ts))))) : h('p', {class: 'muted'}, 'No entries in the last 24 hours.')
+          recent ? recent.entries.length ? h('ul', {class: 'list'}, recent.entries.slice(0, 6).map(e => h('li', null, h('strong', {class: e.action.startsWith('Failed') ? 'danger' : null}, e.action), h('span', {class: 'ell'}, [e.user, e.target].filter(Boolean).join(': ') || e.ip || ''), h('time', null, [e.ip, ago(e.ts)].filter(Boolean).join(', '))))) : h('p', {class: 'muted'}, 'No entries in the last 24 hours.')
             : h('p', {class: 'muted'}, 'See who signs in and which files are opened. ', h('a', {href: '#/activity'}, 'Connect the Nextcloud logs')))),
       ...(I.version ? [h('h2', null, 'Server details'),
       h('div', {class: 'specs'},
@@ -194,10 +194,10 @@ async function overview(id) {
 /* ---------- logs ---------- */
 // Activity is what people did (audit log). Logs is what Nextcloud and the web server reported.
 const TABS = {
-  activity: {title: 'Activity', about: 'See who signs in, which files are opened and changed, and what is shared.', chips: {'': 'Everything', signin: 'Sign-ins', failed: 'Failed sign-ins', file: 'Files', share: 'Sharing', admin: 'Admin'}},
+  activity: {title: 'Activity', about: 'See who signs in, which files are opened and changed, and what is shared.', chips: {'': 'Everything', signin: 'Sign-ins', failed: 'Failed sign-ins', file: 'Files', preview: 'Photo previews', share: 'Sharing', admin: 'Admin'}},
   logs: {title: 'Logs', about: 'See errors and warnings from Nextcloud, and web requests if you add your web server’s access log.', chips: {'': 'Everything', error: 'Errors', warning: 'Warnings and errors', web: 'Web requests'}},
 };
-const CHIP = {signin: 'kind=signin', failed: 'failed=1', file: 'kind=file', share: 'kind=share', admin: 'kind=admin', error: 'level=3', warning: 'level=2', web: 'kind=web'};
+const CHIP = {signin: 'kind=signin', failed: 'failed=1', file: 'kind=file', preview: 'kind=preview', share: 'kind=share', admin: 'kind=admin', error: 'level=3', warning: 'level=2', web: 'kind=web'};
 const filter = {activity: {chip: '', q: ''}, logs: {chip: '', q: ''}};
 const sh = v => `'${v.replaceAll("'", "'\\''")}'`;
 
@@ -240,8 +240,8 @@ const entriesPage = tab => async id => {
   const list = h('div'), top = h('div'), bars = h('div'), more = h('button', {style: 'margin-top:18px'}, 'Load older entries'), csv = h('a', {class: 'button'}, 'Download CSV');
   let last, day, seq = 0;
   const entry = e => {
-    const bad = e.action.startsWith('Failed') || (['system', 'web'].includes(e.kind) && e.level >= 3), rows = [['User', e.user], ['Address', e.ip && [e.ip, e.place].filter(Boolean).join(', ')], ['Request', e.detail], ['Client', e.agent], ['Message', e.target]].filter(r => r[1]);
-    return h('details', {class: 'log'}, h('summary', null, h('time', null, new Date(e.ts * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false})), h('span', {class: 'act ell' + (bad ? ' bad' : '')}, e.action), h('span', {class: 'who ell'}, e.user || ''), h('span', {class: 'what ell'}, e.target || h('span', {class: 'narrow'}, e.user || '')), h('span', {class: 'ip ell', title: e.ip}, e.place && e.place !== 'Local network' ? e.place : e.ip || '')),
+    const bad = e.action.startsWith('Failed') || (['system', 'web'].includes(e.kind) && e.level >= 3), rows = [['User', e.user], ['Address', e.ip && [e.ip, e.place].filter(Boolean).join(', ')], ['Request', e.detail], ['Device', e.device], ['Full client name', e.agent], ['Message', e.target]].filter(r => r[1]);
+    return h('details', {class: 'log'}, h('summary', null, h('time', null, new Date(e.ts * 1000).toLocaleTimeString([], {hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false})), h('span', {class: 'act ell' + (bad ? ' bad' : '')}, e.action), h('span', {class: 'who'}, e.user || '', e.device && h('span', {class: 'place'}, e.device)), h('span', {class: 'what ell'}, e.target || h('span', {class: 'narrow'}, e.user || '')), h('span', {class: 'ip'}, e.ip || '', e.place && h('span', {class: 'place'}, e.place))),
       h('dl', null, rows.map(([k, v]) => [h('dt', null, k), h('dd', null, v)])));
   };
   const add = entries => { for (const e of entries) {
@@ -250,15 +250,50 @@ const entriesPage = tab => async id => {
     list.append(entry(e)); last = e;
   } };
   const tops = (name, items, empty) => h('section', null, h('h3', null, name), items.length ? h('table', {class: 'kv'}, items.map(i => h('tr', null, h('th', null, h('button', {class: 'link wrap', onclick: () => { search.value = f.q = i.name.slice(0, 200); load().catch(x => toast(x.message)); }}, i.name), i.place && h('span', {class: 'muted'}, ' ' + i.place)), h('td', null, count(i.n))))) : h('p', {class: 'muted', style: 'margin-top:6px'}, empty));
+  // Each address opens to show the files used from it
+  let all = false; const opened = new Set();
+  function addressTable(items) {
+    const box = h('section', {style: 'margin-top:26px'});
+    const draw = () => box.replaceChildren(h('h3', null, 'Addresses and their files'),
+      items.length ? h('div', null, (all ? items : items.slice(0, 8)).map(row)) : h('p', {class: 'muted', style: 'margin-top:6px'}, 'No addresses in this period.'),
+      items.length > 8 ? h('button', {class: 'link', style: 'padding-left:0;margin-top:8px', onclick: () => { all = !all; draw(); }}, all ? 'Show fewer' : `Show all ${count(items.length)} addresses`) : '');
+    const row = a => {
+      const inside = h('div', {class: 'files'});
+      const fill = async () => {
+        if (inside.children.length) return;
+        inside.append(h('p', {class: 'muted'}, 'Loading…'));
+        try {
+          const get = kind => api(`/servers/${s.id}/logs?hours=${hours}&tab=activity&kind=${kind}&ip=${encodeURIComponent(a.ip)}`);
+          const [files, previews] = await Promise.all([get('file'), a.previews ? get('preview') : {entries: []}]);  // opened files first
+          const r = {entries: [...files.entries, ...previews.entries], more: files.more || previews.more};
+          inside.replaceChildren(r.entries.length ? h('div', {class: 'scroll'}, h('table', null, h('tr', null, ['When', 'User', 'Action', 'File', 'Device'].map(t => h('th', null, t))), r.entries.map(e => h('tr', null, h('td', {class: 'nowrap'}, when(e.ts)), h('td', null, e.user || ''), h('td', {class: 'nowrap'}, e.action), h('td', {class: 'path'}, e.target), h('td', null, e.device || '')))))
+            : h('p', {class: 'muted'}, 'No files opened or changed from this address in this period.'),
+            h('div', {class: 'row'}, r.more && h('span', {class: 'muted'}, 'Showing the latest 100 of each kind.'), h('button', {class: 'link', style: 'padding-left:0', onclick: () => { search.value = f.q = a.ip; load().then(() => segs.scrollIntoView({block: 'start'})).catch(x => toast(x.message)); }}, 'Show everything from this address')));
+        } catch (x) { inside.replaceChildren(h('p', {class: 'danger'}, x.message)); }
+      };
+      const d = h('details', {class: 'addr', open: opened.has(a.ip), ontoggle: () => { if (d.open) { opened.add(a.ip); fill(); } else opened.delete(a.ip); }},
+        h('summary', null, h('span', null, h('strong', null, a.ip), h('span', {class: 'place'}, a.place || 'Unknown place')), h('span', {class: 'who2'}, a.users.join(', ') || h('span', {class: 'muted'}, 'nobody signed in'), h('span', {class: 'place'}, a.devices.join(', '))),
+          h('span', null, h('strong', null, count(a.files)), a.files === 1 ? ' file event' : ' file events', a.previews > 0 && h('span', {class: 'place'}, `${count(a.previews)} photo previews`)), h('span', {class: a.failed ? 'danger' : 'muted'}, `${count(a.signins)} ${a.signins === 1 ? 'sign-in' : 'sign-ins'}, ${count(a.failed)} failed`), h('time', null, ago(a.last))), inside);
+      return d;
+    };
+    draw();
+    return box;
+  }
+  function noAudit() {
+    const log = Object.keys(s.agent_files).find(p => p.includes('audit')) || '/var/www/nextcloud/data/audit.log';
+    return h('div', {class: 'panel', style: 'margin-top:20px'}, h('h3', null, 'Nextcloud is not sending its audit log yet'), h('p', {style: 'margin-top:6px'}, 'Addresses, users and files come from that log. Turn it on by running this on the Nextcloud server, then open any file in Nextcloud:'),
+      h('pre', null, `cd /var/www/nextcloud\nsudo -u www-data php occ app:enable admin_audit\nsudo -u www-data php occ config:system:set log.condition apps 0 --value=admin_audit\nsudo tail -n 3 ${sh(log)}`),
+      h('p', {class: 'muted', style: 'margin:0'}, 'The last command should print a few entries. They arrive here within seconds. If it prints entries and nothing arrives, check: systemctl status nextmonitoring-agent'));
+  }
   async function load() {
     const mine = ++seq, r = await api(`/servers/${s.id}/logs?${qs()}`);
     if (id !== visit || mine !== seq) return;
     const o = r.overview, H = r.histogram, max = Math.max(1, ...H.counts), total = H.counts.reduce((a, b) => a + b, 0);
     const num = (n, t, bad) => h('div', {class: bad && n ? 'bad' : null}, h('b', null, count(n)), t);
     top.replaceChildren(...(tab === 'activity' ? [
-      h('div', {class: 'totals'}, num(o.signins, 'sign-ins'), num(o.failed, 'failed sign-ins', true), num(o.kinds.file || 0, 'file events'), num(o.kinds.share || 0, 'sharing events'), num(o.kinds.admin || 0, 'admin changes')),
-      h('div', {class: 'split', style: 'margin-top:26px'}, tops('Most file activity', o.users, 'No file events in this period.'), tops('Failed sign-ins by address', o.failed_ips, 'None in this period.'))
-    ] : [
+      h('div', {class: 'totals'}, num(o.signins, 'sign-ins'), num(o.failed, 'failed sign-ins', true), num(o.kinds.file || 0, 'file events'), num(o.kinds.preview || 0, 'photo previews'), num(o.kinds.share || 0, 'sharing events'), num(o.kinds.admin || 0, 'admin changes')),
+      !o.audit && noAudit(), addressTable(r.addresses)
+    ].filter(Boolean) : [
       h('div', {class: 'totals'}, num(o.errors, 'errors', true), num(o.warnings, 'warnings'), num(o.entries, 'Nextcloud entries'), num(o.requests, 'web requests')),
       h('div', {style: 'margin-top:26px'}, tops('Most frequent problems', o.problems, 'No warnings or errors in this period.'))]));
     bars.replaceChildren(h('div', {class: 'bars', role: 'img', 'aria-label': `${count(total)} matching entries over time`}, H.counts.map((n, i) => h('i', {style: `height:${n ? Math.max(3, 100 * n / max) : 0}%`, title: `${when(H.start + i * H.step)}: ${count(n)}`}))),
